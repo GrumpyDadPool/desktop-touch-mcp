@@ -211,13 +211,18 @@ const SUGGESTS: Record<string, string[]> = {
   ],
   OverflowHiddenAncestor: [
     "A parent element has overflow:hidden which silently swallows scroll input",
-    "Pass expandHidden:true to temporarily unlock it (mutates live CSS)",
+    "Pass expandHidden:true to scroll inside it anyway (the page's CSS is not changed)",
     "Or click an expand/collapse control on the page to reveal the content first",
   ],
   VirtualScrollExhausted: [
     "The virtualised list did not reach the target after retryCount attempts",
     "Provide virtualIndex + virtualTotal for direct proportional seeking",
     "Increase retryCount (default 3) or narrow search with hint:'above'|'below'",
+  ],
+  // internal #423: scroll(action:'smart') brought the target inside the window, but an ancestor cuts it off.
+  TargetClipped: [
+    "None of the target is on screen: an ancestor cuts it off (overflow:clip, clip-path and contain:paint cannot be scrolled; an overflow box may not have scrolled far enough)",
+    "Reveal it the way a person would, with the page's own control (a carousel's next button, a tab, an expand toggle), then scroll again",
   ],
   GuardFailed: [
     "Read the perception envelope for attention/guard details",
@@ -358,12 +363,34 @@ const SUGGESTS: Record<string, string[]> = {
     "If the call originates from a background process or service, the OS suppresses foreground transfers — proxy the focus request via the foreground app.",
     "Skip explicit focus_window: tools that accept windowTitle directly (keyboard / desktop_act / browser_click) handle focus internally and may succeed where focus_window cannot.",
   ],
+  // internal #286: terminal(action:'send'/'run') was about to bring Windows Terminal in front and
+  // paste into it, and the destination failed a check; context.detail names which.
+  WindowsTerminalTargetUnsafe: [
+    "Nothing was typed. context.detail says why: tab_split (its selected tab is split into panes), tab_not_terminal (its selected tab is not a terminal, e.g. Settings), tab_unreadable (its selected tab could not be read), tab_changed (the selected tab changed while the window came forward; context.foregroundRestored:false says the window the user was in could not be put back), tab_reader_unavailable (this server cannot read Windows Terminal's tabs at all), foreground_moved (another window came in front while the tab was read or the pane was focused; send again), pane_not_focused (the pane did not take the keyboard focus), pane_focus_unavailable (this server's native addon is too old to focus the pane; nothing moved), own_tab (the selected tab is the one this server's client runs in: the text would arrive as the user's own input), and for method:'foreground_flash' minimized (the flash does not restore it).",
+    "tab_reader_unavailable / pane_focus_unavailable: sending again gives the same answer. Native UI Automation is disabled (DESKTOP_TOUCH_DISABLE_NATIVE_UIA=1) or the native addon is too old; tell the user, or use a classic console (key_locker launch_console with host:'classic').",
+    "tab_split / tab_not_terminal / own_tab: ask the user to select a terminal tab that is not split and is not the client's own, or open one with key_locker launch_console. Do not pass focusFirst:false (terminal) or type without a window to get past it: the text would go to whichever pane or control has the focus.",
+    "minimized: restore the window (focus_window), or send without method:'foreground_flash'.",
+    "tab_unreadable / tab_changed / pane_not_focused: read the terminal (terminal action:'read') and send again once its tab is settled. When context.foregroundRestored is false, tell the user first that the terminal was left in front.",
+  ],
+  // internal #387: terminal send with focusFirst:false found another window in front; nothing was sent.
+  TerminalNotInFront: [
+    "Nothing was sent: with focusFirst:false the text goes to the window in front, and context.inFront is not this terminal (null: no window is in front — the session may be locked).",
+    "Send again without focusFirst:false (the default brings the terminal in front first), or use method:'background' for a classic console.",
+  ],
   // internal #221: the window the call would bring forward is on another virtual desktop. Refused
   // by `_off-desktop.ts` so the user's desktop is not switched; the message carries this code.
   WindowOnOtherDesktop: [
     "Nothing was sent: the window is on another virtual desktop, and bringing it forward would switch the user's desktop.",
     "If context.sameTitleOnScreen is true, a window with that title is on this desktop — name that one exactly (its hwnd, where the tool takes one, or a more specific windowTitle) to act on it.",
     "To act on the window itself, ask the user to switch to its desktop or move it here, then retry.",
+  ],
+  // internal #380: the window is disabled while its own dialog is open (Notepad's Save As), so it
+  // takes no input; refused by `_blocked-by-dialog.ts` before anything is focused.
+  WindowBlockedByDialog: [
+    "Nothing was focused or sent: the window takes no input while the dialog it opened is in front.",
+    "To type into the dialog, pass context.dialogHwnd as hwnd (context.dialogTitle names it; a title is matched as a substring and can pick another window).",
+    "To type into the window itself, the dialog has to be finished or closed first — if it is the user's, ask them.",
+    "No context.dialogHwnd: no dialog of the window is showing. It may be minimized together with its dialog — bring it back (focus_window) and look (desktop_state hasModal) before typing again.",
   ],
   // ADR-029: a click / move / drag aimed at a point that is on no monitor.
   // Since Phase 2a mouse input reaches every monitor, so this is almost always
@@ -540,7 +567,7 @@ const SUGGESTS: Record<string, string[]> = {
   ForegroundNotAllowed: [
     "Windows Terminal takes input only through the foreground; if_unexpected.detail says why that did not happen: the user declined, dismissed the question, or did not answer; this client cannot ask; the terminal is on another virtual desktop or no longer open, or its window, process or active tab changed or could not be read, or it is the window in front (the client may run in one of its tabs — use a terminal in another window), or its selected tab is split into panes or is not a terminal; the text or the window title cannot be shown in full (more than one line, over 600 / 200 characters, or a control, bidirectional or invisible character); or the paste itself failed, in which case the detail says whether anything was typed — read the terminal before any retry.",
     "If the user declined, dismissed or did not answer it, do NOT type into the terminal another way — not keyboard, not clipboard, and not terminal(action:'run'/'send'), which types into Windows Terminal through the foreground without asking: that works around their answer. Ask in the conversation first, and do not repeat the act after a timeout.",
-    "If this client cannot ask, typing into Windows Terminal is not possible here: tell the user, who can type it themselves. Do not use terminal(action:'send', method:'foreground_flash') instead: it has none of these checks.",
+    "If this client cannot ask, typing into Windows Terminal is not possible here: tell the user, who can type it themselves. Do not use terminal(action:'send'/'run') or keyboard(action:'type') instead: they do not ask.",
     "Every type is asked about, so chain commands on one line (a; b or a && b, up to 600 characters) rather than one act each. On another virtual desktop: ask the user to switch to it, or move the terminal here.",
   ],
   // ADR-036 item 16 — the entity could not be found: missing from the live view (or the view has
@@ -563,14 +590,14 @@ const SUGGESTS: Record<string, string[]> = {
     "Re-run {tool:reidentify_element} and act on the fresh entity: the element is still there, but the evidence it was described by no longer matches, so the lease does not vouch for what would be acted on. WHICH property changed is not reported here.",
     "Do NOT retry by coordinate: whatever changed may be what moved the element, and the old rect is where it used to be.",
   ],
-  // **The cause is deliberately not asserted below** — the `EntityNotFound` entry does the same, for
-  // the same reason (gate 2 on #624). A superseded view does NOT arrive here: `replaceViewId`
-  // deletes the old id, so a lease from it answers `entity_not_found` before the generation is ever
-  // compared. What reaches this code is a generation that does not match for a reason this layer
-  // cannot see — including a caller passing a `targetGeneration` that never came from a lease, where
-  // naming a cause would be simply false (Opus review Round 1, 2026-09-18).
+  // **The cause is not asserted below** — the `EntityNotFound` entry does the same, for the same
+  // reason (gate 2 on #624). A superseded view arrives here since internal #361 (a lease from a view
+  // that a later discover of the same window replaced; before, `entity_not_found`), so it is named as
+  // one way this happens, not as the cause. Other generations that do not match have reasons this
+  // layer cannot see — including a caller passing a `targetGeneration` that never came from a lease,
+  // where naming a cause would be simply false (Opus review Round 1, 2026-09-18).
   LeaseGenerationMismatch: [
-    "Re-run {tool:reidentify_element} and act on the fresh entity: this lease's targetGeneration is not the one the view is on now, so the ids it carries describe a snapshot the server no longer answers from. Pass the lease back exactly as discover returned it — the cause is not known at this layer and none is asserted.",
+    "Re-run {tool:reidentify_element} and act on the fresh entity: this lease's targetGeneration is not the one the view is on now, so the ids it carries describe a snapshot the server no longer answers from. Pass the lease back exactly as discover returned it. One way this happens: a later discover of the same window replaced the view this lease came from — act with leases from the latest discover.",
     "Do NOT retry by coordinate: an id whose generation no longer matches says nothing about where its element is now.",
   ],
   // R3 tool exclusion. Not a route that failed: a window this server may not touch at all. The
@@ -615,7 +642,7 @@ const SUGGESTS: Record<string, string[]> = {
     "If you meant to press it, ask for it: desktop_act(action='click') or action='invoke'. Do NOT assume the two are interchangeable — before this refusal existed, a substituted press answered ok:true and looked exactly like a requested one.",
     "The entity's affordances in the desktop_discover response say which actions it offers; action='auto' picks one of them for you.",
     "A type or setValue on a control UI Automation reports as a button, check box, radio button, hyperlink or menu item is this refusal too: none of them takes text, so nothing was typed — if you meant to press it, ask for click or invoke.",
-    "desktop_discover never offers 'select' on any target, so asking for it is always this refusal — reach a list item, combo entry or tab by clicking it. NOTE: screenshot(detail='elements') and workspace_snapshot DO print action:'select' on list items; that is a different reader's word for the same click, and desktop_act does not take it.",
+    "desktop_discover offers 'select' only on a list, tree or grid item read through UI Automation that exposes SelectionItem; on any other target (a combo entry, a tab, a web element, an item without it) asking for it is this refusal — click the item instead.",
   ],
   // Internal #247 — `WindowFrozenError` (`engine/window-frozen.ts`) declares this code.
   // Mac port (M2-1): macOS gives Accessibility to the app that runs the server, not to the server
@@ -786,6 +813,14 @@ const SUGGESTS: Record<string, string[]> = {
     "Drop forceKeystrokes (default false) so auto-clipboard promotion handles non-ASCII / IME-active windows transparently.",
     "Diagnose live state via desktop_state — hints.imeOpen reports the focused window's IME composition mode.",
   ],
+  // Internal #322: keyboard({action:'type'}) by keystroke, with a space or a line break in the text, found
+  // the keyboard focus on a control that takes no text (context.focusedType). Pre-injection refusal —
+  // nothing was sent, not even Ctrl+A.
+  FocusedControlTakesNoText: [
+    "Nothing was typed: the keyboard focus is on a control that takes no text (context.focusedType, e.g. a Button), and the text has a space or a line break, which would press it.",
+    "Put the focus on the text field first — click it (click_element / desktop_act click, or browser_click on a web page) — then type again.",
+    "To press the focused control or send its access key on purpose, use keyboard(action='press') instead.",
+  ],
   // Issue #180 (matrix doc §3.1 / §5.2): clipboard(action:'write') post-write
   // read-back returned bytes that disagree with the requested UTF-16LE payload.
   ClipboardWriteNotDelivered: [
@@ -897,7 +932,7 @@ const SUGGESTS: Record<string, string[]> = {
     "Use scroll({action:'to_element', name|selector}) when you know the target — bypasses the wheel channel entirely via UIA ScrollItemPattern or CDP scrollIntoView (the same Tier 1 / Tier 2 destination-explicit channels ADR-018 Phase 1b/3 wire into action='raw')",
     "Verify the target is actually scrollable: run desktop_state or screenshot(detail='text') first to confirm the focused element under the cursor accepts wheel input — transparent layered overlays (Dell DDPM, Logitech Options+, etc.) intercept wheel events and produce reason='wheel_overlay_intercepted' once ADR-018 Phase 4 detection ships",
     "If the target runs elevated (admin) and the caller does not, wheel events are blocked by UIPI — re-run the caller with matching integrity level",
-    "If the target uses overlay/Chromium scrollbars (no Win32 scrollbar), pass coords inside the actual scrollable region — the cursor must be over a scroll-receiving element. For Chrome/Edge tabs prefer scroll(action:'smart') which uses CDP (the same path ADR-018 Phase 3 wires into action='raw' as Tier 2)",
+    "If the target uses overlay/Chromium scrollbars (no Win32 scrollbar), pass coords inside the actual scrollable region — the wheel goes to the element under (x,y), on the CDP road for Chrome/Edge tabs too. If that part cannot scroll further, scroll(action:'smart') or scroll(action:'to_element') reach an element without the wheel",
   ],
   SetValueAllChannelsFailed: [
     "Verify the element supports text input",
@@ -1063,6 +1098,8 @@ const SUGGESTS: Record<string, string[]> = {
     "ALTERNATIVELY: the DisplayAlerts save-restore guard failed during SaveAs — typically means the COM apartment is being torn down concurrently. Retry with a fresh excel() call.",
   ],
   VbaMacroExecutionFailed: [
+    "\"the macro raised runtime error <n>: <text>\": the macro ran and VBA stopped it with that error (context.vbaErrorNumber / vbaErrorDescription). Fix the code; nothing else is wrong with the setup.",
+    "\"did not return within <n> s\": the run's Excel was ended. A compile error, a MsgBox / InputBox, `End`, or an endless loop keeps Application.Run from returning. Fix the code, or raise timeoutSeconds for a macro that is just long.",
     "Application.Run rejected the macro. Most common cause is HRESULT 0x800a03ec: macros disabled by Trust Center.",
     "Ensure the workbook is in a registered Trusted Location (the bridge does this automatically via SaveAs to %LOCALAPPDATA%\\desktop-touch-mcp\\trusted-vba).",
     "Verify HKCU VBAWarnings=1 — otherwise dynamically-authored macros are blocked even from Trusted Locations.",
@@ -1152,7 +1189,7 @@ const SUGGESTS: Record<string, string[]> = {
     "This tool is Windows-only.",
   ],
   KeyLockerHandshakeRejected: [
-    "The locker helper started but its secure handshake was rejected. Restart the MCP server so a fresh locker session is created. If the message names a protocol mismatch, the installed bin/key-locker.exe does not match this server: reinstall the same version instead.",
+    "The locker helper started but its secure handshake was rejected. If the message names a protocol mismatch, the installed bin/key-locker.exe does not match this server: reinstall the same version (a restart does not fix it). Otherwise restart the MCP server so a fresh locker session is created.",
   ],
   KeyLockerPipeUnavailable: [
     "The connection to the locker helper was lost. Retry; if it persists, restart the MCP server.",
@@ -1668,6 +1705,10 @@ function classify(message: string): { code: string; suggest: string[] } {
   // toggling the safe paths (forceImeOff / use_clipboard / drop forceKeystrokes).
   if (m.includes("imeonduringtype") || m.includes("ime on during type")) {
     return { code: "ImeOnDuringType", suggest: SUGGESTS.ImeOnDuringType };
+  }
+  // Internal #322: keyboard({action:'type'}) refused before sending — the focus takes no text.
+  if (m.includes("focusedcontroltakesnotext")) {
+    return { code: "FocusedControlTakesNoText", suggest: SUGGESTS.FocusedControlTakesNoText };
   }
   // Phase 5 I1 (Phase 2a F4): keyboard({action:'type'}) Focus Leash mid-stream
   // focus theft typed code. SUGGESTS dictionary entry above provides the SSOT

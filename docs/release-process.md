@@ -189,6 +189,8 @@ Record every narrowing here so the exceptions stay visible:
   2.3.0 at about 14:28:50Z. **Verify npm publish** polls for 2 minutes (12 × 10 s), so it gave up
   first. A red Verify step is therefore not proof that nothing was published: check
   `npm view @harusame64/desktop-touch-mcp@X.Y.Z version` for several minutes before cutting a patch.
+  (Since 2026-10-28, after 2.3.4 went red the same way: the check is its own job, `npm-verify`, which waits up
+  to 10 minutes for both the version and the `latest` tag, and can be re-run alone without re-running the publish.)
 - **v2.3.1 (2026-10-13)** — a dogfood pass by win2 on 94c7aea2 (#816):
   - D0: version, HTTP 6/6, npx from the packed tarball.
   - D1: the key locker exits with the server — hard kill and graceful stop, 3/3 each.
@@ -244,6 +246,93 @@ Record every narrowing here so the exceptions stay visible:
     v2.3.1 refused the rename (EBUSY) and was kept; initialize answered at 110 s; the prune removed 48 releases in
     about 87 s after the spawn while the server answered; `dev-local`, v2.3.1, v2.3.2, v2.3.3 remained (0.72 GB);
     both legacy download-* folders were removed; no .trash-* left; the v2.3.1 servers kept running untouched.
+- **v2.3.4 (2026-10-28)** — an urgent patch for public #859, narrowed by the user's decision. Every runtime fix in it
+  (#854, #855, #856, #857, #858, #863) already ran on win2's machine on its own PR. Planned: one build of the release
+  head (native addon included), then:
+  - D0: version, HTTP 6/6 reporting 2.3.4, `publish --dry-run`, and npx from the packed tarball stopping at the
+    PENDING manifest.
+  - D1: #859, the reporter's `repro-stderr.cjs` 3 times (exits on its own, no uncaught loop), plus the in-flight
+    cell (a 3 s `wait_until` answers on stdout before the exit).
+  - D2: one cell each from #856 (2^32 + H refused), #857 (a hidden Settings frame by its handle answers
+    `window_frozen`) and #858 (`@active` types into the shown window with the same page minimised).
+  - D3: the usual regressions, 3/3.
+  Results (win2, 18b284d4, a clean worktree, `npm ci` + `build:rs` (GNU release, sha256 18C165BF…0E13) + `build`):
+  - D0: HTTP 6/6 on 23848, `version: 2.3.4`, 32 tools. `publish --dry-run`: 5 files. npx from the packed tarball
+    (`npx --yes --package file:<tgz> desktop-touch-mcp --help`) stopped at the PENDING manifest, exit 1. The bare
+    `npx --yes <tgz> --help` form printed nothing and exited 0 twice without installing anything, so it is not a check.
+  - D1: three runs exited on their own, code 0, 98–108 ms after stderr closed, with 0 `uncaught` lines and one `exit`
+    line (`stderr broken pipe (EPIPE) — parent exited`). In-flight: the `wait_until` answer reached stdout 2,764 ms
+    after the cut, and the process exited 15 ms later (`inflight drained after grace`).
+  - D2: #856 2^32 + H → InvalidArgs, decimal H read. #857 the hidden Settings frame by handle → `window_frozen` in
+    93 ms; `windows[]` marks the frame and its content `isCloaked` + `isFrozen`. #858 `@active` typed only into the
+    shown Edge with the same page minimised in Chrome (resolvers n=1).
+  - D3: a WinForms TextBox and DropDownList setValue, a text editor type and Calculator invoke, 3/3 each, all through
+    UIA. The DropDownList write does not fire SelectedIndexChanged; the same is true of 2.3.3.
+  - No P1, no regression.
+  Post-publish (tag v2.3.4 = 210d2316; npm latest 2.3.4; the CI's "Verify npm publish" step was red from registry lag
+  while the publish step succeeded, and the published launcher's sha256 entries matched both zips):
+  - macOS (mac, real cache): `npx -y …@2.3.4 --help` installed v2.3.4 and printed the macOS-preview usage; the prune
+    removed v2.3.2 and kept v2.3.3 and v2.3.4.
+  - Windows (win2, real cache, cwd %TEMP%): `--help` installed v2.3.4 in 110 s (sha256 020a4d6f…, not pending);
+    releases went from dev-local, v2.3.2, v2.3.3 to dev-local, v2.3.3, v2.3.4. Because `--help` ends the runtime at
+    once, the launcher exited while removing v2.3.2 and left a partial `.trash-v2.3.2-*`; the next start swept it,
+    as `pruneCache` is built to. initialize over npx stdio answered in 3 s with `desktop-touch 2.3.4` and 32 tools;
+    stdin EOF exited with code 0. Three v2.3.3 servers kept their pids throughout.
+  - MCP Registry: published 2.3.4 from mac (`mcp-publisher` 1.8.4, GitHub device login relayed to the user);
+    latest = 2.3.4, active.
+- **v2.4.0 (2026-10-30)** — narrowed by the user's decision (the middle of three scopes offered). Each of the
+  eleven runtime PRs in it (#868–#878) ran on win2's machine before it merged, but #873 and #874 change how every
+  keystroke text is typed, so Step 3 is kept. Planned: one build of the release head (native addon included), then:
+  - D0: version, HTTP 6/6 reporting 2.4.0, `publish --dry-run`, and npx from the packed tarball stopping at the
+    PENDING manifest.
+  - D1: one cell from each PR — #868 an `ambiguous_target` refusal naming the minimised window; #869 `browser_click`
+    behind another app's window names `forceFocus`, and `forceFocus: true` clicks; #870 a maximized window stays
+    maximized after `focus_window`; #871 a `browser_*` call without `tabId` uses the page, not the browser's own
+    pages (if a sign-in or consent dialog can be brought up; otherwise say it was not run); #872 `browser_click` on
+    a tab its window is not showing → `BrowserPointCovered`, `coveredBy: "tab"`; #873 a keystroke `"a b"` with the
+    focus on a button → `FocusedControlTakesNoText`, and Calculator still takes `12+3=`; #874 two lines into a
+    text editor and into PowerShell, each one break, run in order; #875 `window_dock` of a window with a minimum
+    width → `sizeDiffers`, on screen; #876 `focus_window` with `chromeTabUrlContains` and the title from before the
+    switch; #877 a field inside an `aria-modal` panel is written, one outside it refused; #878 a handle-aimed click
+    on a web text area → `FocusedTextField`.
+  - D2: Step 3 — the keyboard, mouse, terminal, clipboard and scroll scenarios in internal
+    `docs/llm-audit/dogfood-scenarios/`. Steps 2 and 4 are not run.
+  - D3: the usual regressions, 3/3.
+  Results (win2, 15b328e6, a clean worktree, `npm ci` + `build:rs` (GNU release, sha256 cb1d5765…469c6b) + `build`):
+  - D0: HTTP 6/6 on 23848, `version: 2.4.0`, 32 tools. `publish --dry-run`: 5 files. npx from the packed tarball
+    stopped at the PENDING manifest, exit 1.
+  - D1: #868 refused (`AutoGuardBlocked`; the text names the minimised window's handle, the one on screen and
+    `@active`), nothing typed. #869 a TopMost window over the button → `BrowserPointCovered` naming `forceFocus`;
+    with it, the click went through from behind Notepad. #870 the maximized window stayed zoomed. #871 not run (no
+    sign-in or consent dialog could be brought up). #872 `coveredBy: "tab"` naming both tabs; nothing pressed, no
+    switch. #873 `"a b"` on a button → `FocusedControlTakesNoText` (Button), no click or key reached the page;
+    Calculator took `12+3=` (15). #874 Notepad one break; a web text area saw a, Enter, b with no Control;
+    PowerShell (conhost, foreground) ran both lines in order. #875 a 700×500 minimum → placed on screen,
+    `sizeDiffers: ["width","height"]`. #876 the old title found the window, `activatedTab` S308. #877 the field in
+    the panel written, the one outside refused with `modal_blocking` and left empty. #878 the handle-aimed click put
+    the focus in the text area, 2/2 (the code `FocusedTextField` is internal and not in the reply); with the browser
+    behind another window it is `aim_route_failed`, as the CHANGELOG says.
+  - D2: keyboard and terminal cells side by side with 2.3.4: every answer the same, so #873/#874 changed no
+    existing cell. Not run: k2.5, the Windows Terminal cell of k2.2, t1.3 and mouse 3.2 (administrator windows),
+    clipboard 5.2/5.3 (no clipboard manager or DLP). Found, the same on 2.3.4 (not regressions, filed separately):
+    a keystroke `\n` sent by the default route to a conhost window goes as `wm_char` and arrives as "m" with
+    `ok: true`; `scroll` capture of a 40-section page answered `ok: true` with one frame although the page scrolled.
+  - D3: WinForms TextBox and DropDownList setValue, Notepad type, Calculator invoke, 3/3 each, all through UIA.
+  - No P1, no regression.
+  Before the tag, a codex fact check of the notes found four statements the code contradicts (the refused typing is
+  `keyboard` `type` only; `focus_window` tries the windows the title names first; an oversized docked window keeps
+  only its top-left corner in the work area; two same-place browser windows still bring the tab forward); they were
+  corrected and a second check found none.
+  Post-publish (tag v2.4.0 = d7ac170d; npm latest 2.4.0; every release job green, Verify included; the published
+  launcher's sha256 entries matched both zips):
+  - macOS (mac, real cache): `npx -y …@2.4.0 --help` installed v2.4.0 and printed the macOS-preview usage; the
+    prune removed v2.3.3 and kept v2.3.4.
+  - Windows (win2, real cache, cwd %TEMP%): `--help` installed v2.4.0 in 117 s (sha256 ae967eb9…, not pending).
+    initialize over npx stdio answered in 3.0 s with `desktop-touch 2.4.0` and 32 tools; stdin EOF exited 0. Three
+    v2.3.4 servers and two launchers kept their pids. v2.3.3 was not pruned: a stale `running/` mark of it names
+    a pid Windows has since given to another program, and the mark is tested by pid alone (internal #327).
+  - MCP Registry: published 2.4.0 from mac (`mcp-publisher` 1.8.4, GitHub device login relayed to the user);
+    latest = 2.4.0, active.
 
 ### HTTP Transport Verification (Required)
 
@@ -768,19 +857,37 @@ Verify at: `https://registry.modelcontextprotocol.io/servers/io.github.Harusame6
 
 ## Operational Notes
 
-### The release zip does not inherit `overrides` (checked 2026-08-04)
+### The release zip's dependencies: `release/` (since internal #348, 2026-11-11)
 
-The zip's dependency tree is **not** the tree we test. Two facts about the
-"Install production dependencies" step in `release.yml`:
+Both zips install their runtime dependencies with `npm ci` from the committed
+`release/package.json` + `release/package-lock.json` (`release.yml` "Install
+production dependencies", `scripts/build-release-macos.mjs`). That lock pins
+every version the zip ships, and `release/package.json` carries the root's
+top-level `overrides`, so an override now reaches the zip. Both builds then run
+`npm audit --omit=dev --audit-level=high` on that tree and stop on a high or
+critical advisory.
 
-1. It synthesises a minimal `package.json` containing only `name`, `version`,
-   `type` and `dependencies`. The root **`overrides` block is dropped.**
-2. It runs `npm install --no-package-lock`, so every range resolves fresh at
-   build time rather than to the versions in our `package-lock.json`.
+- **Why a separate lock:** the npm package is only the launcher, so the runtime
+  packages are `devDependencies` at the root. Dependabot scores them
+  "development" there and an `npm audit --omit=dev` of the root skips them. In
+  `release/` they are production, and Dependabot watches that folder too.
+- **Keep the two in step:** `tests/unit/release-lock-matches-the-root.test.ts`
+  (run in CI's macOS job) fails when a runtime package's locked version or range
+  differs between `release/` and the root, or when the top-level `overrides`
+  differ, and when any package the release lock ships is at another version than
+  the root lock's. Change the root first (the usual install), then run
+  `node scripts/sync-release-lock.mjs`: it regenerates `release/package-lock.json`
+  from the root lock, so every shipped package is at the version the tests run.
+  A Dependabot PR on `/release` alone is therefore red; apply its bump at the root
+  and run the script.
+- **Nested overrides** (the `eslint` / `@typescript-eslint` ones) are dev-only
+  and stay at the root.
 
-So a security fix applied through `overrides` protects local development and CI
-but has **no guaranteed effect on what users download**. Whether the zip is safe
-depends on what the ranges happen to resolve to that day.
+Before #348 (up to and including v2.4.x), the step synthesised a `package.json`
+with only `name`, `version`, `type` and `dependencies`, dropping the root
+`overrides`, and ran `npm install --no-package-lock`, so every range resolved
+fresh on release day. The measurements below are from that time (checked
+2026-08-04).
 
 For the three `ip-address` advisories the `overrides` entry guards against —
 GHSA-v2v4-37r5-5v8g (`<= 10.1.0`), GHSA-22jq-vg5j-6vgg (`10.1.1`–`10.2.0`) and
@@ -809,9 +916,10 @@ advisory's range.
 **Do not remove the `overrides` entry because `express-rate-limit` now declares
 a compatible range.** `^10.2.0` still admits 10.2.0 and 10.2.1, both inside the
 affected range of GHSA-4xrf-jv44-h6hh; `"ip-address": "^10.2.2"` is the floor
-that keeps those two out **of the tree we test and CI** — like every override,
-it does not reach the zip, so it is not artifact protection. `package.json` is
-JSON and cannot carry the comment, so this is where that rationale lives.
+that keeps those two out. Before #348 it reached only the tree we test and CI,
+not the zip; since #348 `release/package.json` carries it to the zip as well.
+`package.json` is JSON and cannot carry the comment, so this is where that
+rationale lives.
 
 **When you fix a runtime-dependency advisory with `overrides`, verify the fix in
 the built zip, not just in `npm ls`.** Check **every** installed copy, not the
@@ -839,6 +947,16 @@ rather than reading it as a pass.
 
 Dev-only advisories (anything reached through `devDependencies`, e.g. `postcss`
 via `vitest` → `vite`) never enter the zip and are unaffected by this gap.
+
+The dev-only `minimatch` overrides (GHSA-g3hv-75wg-m249, Dependabot alert #85,
+added 2026-11-09) are scoped to the two parents that pull it:
+`"eslint": { "minimatch": "^11.0.1" }` (which also covers `@eslint/config-array`
+under it) and `"@typescript-eslint/typescript-estree": { "minimatch": "^11.0.1" }`.
+They are nested rather than global, because minimatch 11 removed `makeRe`, `AST`
+and some options: a future tool that wants `minimatch@^3` or `^9` keeps its own
+major. **Remove both entries** when eslint and `@typescript-eslint/typescript-estree`
+declare `minimatch` `^11` themselves (or a fixed 10.x ships). Check with
+`npm ls minimatch --all` that no path falls back below 11.0.1.
 
 ### Other notes
 

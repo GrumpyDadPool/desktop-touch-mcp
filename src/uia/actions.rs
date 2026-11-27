@@ -210,6 +210,10 @@ fn click_element_impl(ctx: &UiaContext, opts: &ClickElementOptions) -> napi::Res
         let pat = match elem.GetCurrentPattern(UIA_InvokePatternId) {
             Ok(p) => p,
             Err(_) => {
+                // internal #324 — a text field has no Invoke, and a click on one is for the focus.
+                if opts.hwnd.is_some() && is_text_field(&elem) {
+                    return Ok(focus_text_field(ctx, &elem));
+                }
                 return Ok(ActionResult {
                     ok: false,
                     element: None,
@@ -286,6 +290,45 @@ fn click_element_impl(ctx: &UiaContext, opts: &ClickElementOptions) -> napi::Res
                 })
             }
         }
+    }
+}
+
+/// `ActionResult::code` on a click that moved the focus into a text field instead of pressing it.
+pub(crate) const FOCUSED_TEXT_FIELD: &str = "FocusedTextField";
+
+/// An `Edit`. Not a `Document`: the element is found by the first name that contains the one asked for,
+/// depth first, and a page's own `Document` comes before its fields — a field named "Search" on a page
+/// titled "Search results" would find the page, and focusing it would answer the click (codex on #878).
+/// MEASURED win2: the web fields and Notepad's body this road is for are `Edit`s.
+fn is_text_field(elem: &IUIAutomationElement) -> bool {
+    unsafe { elem.CurrentControlType() }
+        .map(|t| t.0 == UIA_EditControlTypeId.0)
+        .unwrap_or(false)
+}
+
+/// internal #324 — a click on a text field (`Edit`) with no Invoke, on the handle road: the focus is moved into
+/// it (`focus_first.rs`), and that is the click. MEASURED win2 (2026-10-30, Chrome): a web page's
+/// `<textarea>` and `<input>` are `Edit`s with no Invoke, and `desktop_act` click on one aimed by handle
+/// answered `aim_route_failed` on every build — the handle road does not finish as a coordinate click.
+/// The title road keeps its coordinate click, which also puts the caret where it lands. When the focus
+/// was not moved (Chromium behind another window is left where it is, by measurement), the click is
+/// refused as before, with the reason.
+fn focus_text_field(ctx: &UiaContext, elem: &IUIAutomationElement) -> ActionResult {
+    use super::focus_first::{ALREADY, BY_LEGACY_TAKEFOCUS, BY_UIA, BY_WIN32};
+    let name = unsafe { elem.CurrentName() }.map(|b| b.to_string()).unwrap_or_default();
+    let by = super::focus_first::move_focus_first(ctx, elem);
+    let moved = [BY_WIN32, BY_UIA, BY_LEGACY_TAKEFOCUS, ALREADY].contains(&by);
+    ActionResult {
+        ok: moved,
+        element: moved.then_some(name),
+        // The words of the refusal before this road, which the server's classifier knows
+        // (`uia-route-failure.ts`); `focused_by` says why the focus did not move (win2 on #878).
+        error: (!moved).then(|| "InvokePattern not supported by this element".into()),
+        code: Some(if moved { FOCUSED_TEXT_FIELD } else { "PatternNotSupported" }.into()),
+        focused_by: Some(by.into()),
+        selected: None,
+        notified: None,
+        focus_inside: None,
     }
 }
 
@@ -959,6 +1002,31 @@ fn find_value_target(
                 .ok_or_else(|| napi::Error::from_reason(ELEMENT_AMBIGUOUS_TEXT));
         }
     }
+    // internal #293 (codex on #964): a nameless box discovered by the text beside it is addressed by its
+    // AutomationId alone. Discover's walk prunes offscreen subtrees and this search does not, so an id
+    // unique in the read can repeat here (a template's offscreen row first): every match is collected,
+    // and the one at the discovered rect is written; when the rect does not pick one, nothing is.
+    if let (None, Some(automation_id), Some(rect)) = (name, automation_id, opts.rect.as_ref()) {
+        // The same comparison the first-match search makes (`matches_with_ct`), every match collected.
+        let ct_lower = control_type.map(|c| c.to_lowercase());
+        let Collected { found, skipped } = collect_among_descendants(ctx, window, usize::MAX, |elem| {
+            matches_with_ct(elem, &None, Some(automation_id), &ct_lower)
+        })?;
+        if skipped && !found.is_empty() {
+            return Err(napi::Error::from_reason(ELEMENT_AMBIGUOUS_TEXT));
+        }
+        // `true`, as for the exact-name match above: the element is the one discovered (its id, and its
+        // rect when the id repeats), so the focus check after a failed write runs for it too and the
+        // keyboard rung does not type into a neighbour that holds the focus (codex on #964).
+        if found.len() == 1 {
+            return Ok((found.into_iter().next().unwrap(), true));
+        }
+        if !found.is_empty() {
+            return one_at_rect(found, Some(rect))
+                .map(|e| (e, true))
+                .ok_or_else(|| napi::Error::from_reason(ELEMENT_AMBIGUOUS_TEXT));
+        }
+    }
     find_element_in_window(ctx, window, opts.name.as_deref(), opts.automation_id.as_deref(), None).map(|e| (e, false))
 }
 
@@ -1199,7 +1267,8 @@ fn insert_text_impl(ctx: &UiaContext, opts: &InsertTextOptions) -> napi::Result<
 /// PowerShell twins would take their first descendant (their filters become `$true`).
 ///
 /// **One entry could send an empty one, and no longer can** (gate 2): every other caller refuses it
-/// — discover drops nameless elements (`uia-provider.ts`), and the V1 tools ask for a name or an
+/// — discover lists a nameless element only with an AutomationId unique in its read (`uia-provider.ts`,
+/// internal #293), and the V1 tools ask for a name or an
 /// AutomationId — but `scroll`'s `target` was `z.string()` with no minimum, so
 /// `scroll(action='smart', target:'')` reached `get_scroll_ancestors`, where the two clients would
 /// now answer differently: nothing here, the window's first child there. `target` is `.min(1)` now,

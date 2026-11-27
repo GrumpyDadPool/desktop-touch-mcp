@@ -475,7 +475,9 @@ export declare function uiaGetTextViaTextPattern(opts: { windowTitle: string; ti
 export declare function uiaScrollIntoView(opts: { windowTitle: string; name?: string; automationId?: string }): Promise<NativeScrollResult>
 export declare function uiaGetScrollAncestors(opts: { windowTitle: string; elementName: string }): Promise<Array<NativeScrollAncestor>>
 export declare function uiaScrollByPercent(opts: { windowTitle: string; elementName: string; verticalPercent: number; horizontalPercent: number }): Promise<NativeScrollResult>
-export declare function uiaScrollByWheelAtHwnd(opts: { hwnd: string; wheelDeltaY: number; wheelDeltaX: number }): Promise<NativeScrollResult>
+/** internal #409 — the windows of the Documents inside a Chromium frame's contents area (`MultiContentsView`), or null. */
+export declare function uiaPageWindowsInContents(frame: string): Promise<string[] | null>
+export declare function uiaScrollByWheelAtHwnd(opts: { hwnd: string; wheelDeltaY: number; wheelDeltaX: number; pageWindows?: string[]; pointX?: number; pointY?: number }): Promise<NativeScrollResult>
 /**
  * ADR-019 MVP-1 (Stage 1) — read-only ScrollPercent companion to
  * `uiaScrollByWheelAtHwnd`. Returns the percent (0.0..=100.0) on the requested
@@ -487,6 +489,14 @@ export declare function uiaReadScrollPercentAtHwnd(opts: { hwnd: string; axis: "
 export declare function uiaGetVirtualDesktopStatus(hwndIntegers: Array<string>): Promise<Record<string, boolean>>
 /** internal #227 — the selected tab of a Windows Terminal window, or null. */
 export declare function uiaGetSelectedTab(hwnd: string): Promise<SelectedTab | null>
+/**
+ * internal #370 — put Windows Terminal's keyboard focus on the one pane of its selected tab, and wait
+ * until UIA reports it focused (`"focused"`), the selected tab is not `expected_tab`
+ * (`"tab_changed"`), another window is in front right before the focus move (`"foreground_moved"`,
+ * nothing moved), or none of these within `timeout_ms` (`"not_focused"`). Call it only while the
+ * window is in front: `SetFocus` activates it.
+ */
+export declare function wtFocusTerminalPane(hwnd: string, timeoutMs: number, expectedTab?: string | undefined | null): Promise<string>
 export interface SelectedTab {
   name: string
   runtimeId: string
@@ -554,6 +564,10 @@ export declare function win32GetProcessIdentity(pid: number): NativeProcessIdent
 export declare function win32GetProcessCommandLine(pid: number): string[] | null
 /** internal #247 — whether the OS froze the process (a suspended packaged app); null when it cannot be read. */
 export declare function win32ProcessIsFrozen(pid: number): boolean | null
+/** internal #250 — the window's AppUserModelID property (a packaged app's frame carries it); null when it has none. */
+export declare function win32GetWindowAppUserModelId(hwnd: bigint): string | null
+/** internal #250 — the process's AppUserModelID; null for a process that is not a packaged app, or cannot be opened. */
+export declare function win32GetProcessAppUserModelId(pid: number): string | null
 export declare function win32GetScrollInfo(hwnd: bigint, axis: string): NativeScrollInfo | null
 export declare function win32PostMessage(hwnd: bigint, msg: number, wParam: bigint, lParam: bigint): boolean
 export declare function win32ConsolePasteNoFocus(hwnd: bigint, text: string): NativeConsolePasteResult
@@ -848,10 +862,12 @@ export declare function excelSetVisible(sessionId: number, visible: boolean): vo
  * save-restore guard (ADR-015 §7 R9). Exposed for manual control. */
 export declare function excelSetDisplayAlerts(sessionId: number, enabled: boolean): void
 
-/** Create a fresh blank workbook on the active session. */
+/** Create a fresh blank workbook on the active session. The session keeps
+ * it: `excelVbaModuleAdd`, `excelWorkbookSaveAs` and `excelWorkbookClose`
+ * act on it, not on the active workbook (internal #345). */
 export declare function excelWorkbookAddNew(sessionId: number): void
 
-/** Save the active workbook. `fileFormat` is the numeric `XlFileFormat`
+/** Save the workbook `excelWorkbookAddNew` added. `fileFormat` is the numeric `XlFileFormat`
  * value; v1 supports `52` (xlOpenXMLWorkbookMacroEnabled / `.xlsm`) only —
  * passing other values throws `VbaUnsupportedArgumentType`. Internally
  * manages `DisplayAlerts` via a save-restore guard. */
@@ -861,11 +877,13 @@ export declare function excelWorkbookSaveAs(
   fileFormat: number,
 ): void
 
-/** Close the active workbook. Does not close `Excel.Application` —
- * use `excelSessionClose` for that. */
+/** Close the workbook `excelWorkbookAddNew` added in this session (not
+ * the active one, internal #345). Throws when the session added no
+ * workbook. Does not close `Excel.Application` — use `excelSessionClose`
+ * for that. */
 export declare function excelWorkbookClose(sessionId: number, saveChanges: boolean): void
 
-/** Add a VBA module to the active workbook + write source into it.
+/** Add a VBA module to the workbook `excelWorkbookAddNew` added + write source into it.
  * Requires `AccessVBOM = 1` (HKCU or HKLM); otherwise throws
  * `VbaAccessNotTrusted`. */
 export declare function excelVbaModuleAdd(
@@ -874,11 +892,14 @@ export declare function excelVbaModuleAdd(
   code: string,
 ): void
 
-/** Run a previously-added macro by name. Calls `Application.Run`.
+/** Run a previously-added macro by name. Calls `Application.Run` and
+ * returns what it returned when that is a string (null otherwise).
  * Requires the workbook to be anchored in a Trusted Location (see
  * ADR-015 §3.6 / Phase 2e); otherwise throws `VbaMacroExecutionFailed`
- * with HRESULT `0x800a03ec`. */
-export declare function excelMacroRun(sessionId: number, macroName: string): void
+ * with HRESULT `0x800a03ec`. With `timeoutMs`, ends this session's Excel
+ * when Run has not returned by then and throws `VbaMacroExecutionFailed`
+ * (internal #350). */
+export declare function excelMacroRun(sessionId: number, macroName: string, timeoutMs?: number | undefined | null): string | null
 
 /** Read HKCU / HKLM `AccessVBOM` state without modifying the registry.
  * Used by the Phase 4 MCP tool's `check_access_vbom` action. */
@@ -938,6 +959,8 @@ export interface NativeMacAxTreeOptions {
   timeoutSecs?: number
   /** Budget for the whole walk, default 15000. */
   maxMs?: number
+  /** Walk only the element that is this window (a CGWindowID: a root, or a sheet under one), plus the menu bar when asked. */
+  windowId?: number
 }
 
 export interface NativeMacAxElement {
@@ -961,7 +984,13 @@ export interface NativeMacAxElement {
   focused?: boolean
   actions: string[]
   valueSettable: boolean
+  /** A text field that stands for a file (it carries `AXFilename`, e.g. a Finder name cell): writing it renames nothing. */
+  namesFile?: boolean
+  /** The OS's name for a title-bar button (AXRoleDescription, e.g. "閉じるボタン"); only on those buttons. */
+  roleDescription?: string
   childCount: number
+  /** In a read by window id: on the one element that is that window (a root, or a sheet), its CGWindowID. */
+  windowId?: number
 }
 
 export interface NativeMacAxTree {
@@ -994,6 +1023,10 @@ export interface NativeMacAxTarget {
   /** The element was the only one of its kind under its root, its position aside, when read: only then is it looked for where it moved (internal #260, #270). */
   relocatable?: boolean
   timeoutSecs?: number
+  /** For an act on a list item: the name read for it (its first child text). Checked just before the action; another name refuses (`element_changed`). */
+  expectedItemName?: string
+  /** For an element that was not unique: its siblings as read (`siblingSignature`). Another set now refuses (`element_changed`, internal #271). */
+  expectedSiblings?: string
 }
 
 export interface NativeMacActResult {
@@ -1005,6 +1038,8 @@ export interface NativeMacActResult {
   role?: string
   /** For `modal_blocking`: `sheet:<title>` or `modal_window:<title>`. */
   blocker?: string
+  /** The action (`perform`) or the write (`set_value` / `insert_text`) was sent to the app. A failure with this set may have acted; without it nothing was asked. */
+  performed?: boolean
 }
 
 export interface NativeMacCaptureOptions {

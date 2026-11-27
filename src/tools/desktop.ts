@@ -26,6 +26,17 @@ import { bakeEntityCapabilities } from "../capabilities/registry.js";
 import { isUiaCacheStale } from "../engine/identity-tracker.js";
 import type { AttentionState } from "../engine/perception/types.js";
 
+
+/**
+ * Whether a desktop_discover `query` (lowercased) matches an entity: its label, or for a Word page body the lines
+ * visible on it (internal #217 part 2). A label with its row's words added (labelContext) is matched by the control's
+ * own name: a query for a row's name ("Beta") does not return that row's "Delete" (internal #420, /code-review on #1026).
+ */
+export function entityMatchesQuery(e: UiEntity, q: string): boolean {
+  const own = e.labelContext && e.label?.endsWith(` — ${e.labelContext}`) ? e.label.slice(0, -(e.labelContext.length + 3)) : e.label;
+  return !!(own?.toLowerCase().includes(q) || e.locator?.uia?.visibleText?.toLowerCase().includes(q));
+}
+
 export type { ViewConstraints, EntityCapabilities };
 
 // ── Input / Output types ──────────────────────────────────────────────────────
@@ -42,6 +53,8 @@ export interface DesktopSeeInput {
 export interface EntityView {
   entityId: string;
   label?: string;
+  /** internal #293 — the label is the text beside a field whose own name is empty, not its name. */
+  labelInferred?: true;
   role: string;
   confidence: number;
   sources: string[];
@@ -716,8 +729,7 @@ export class DesktopFacade {
       const q = input.query.toLowerCase();
       const read = resolved.length;
       // internal #217 part 2 — a Word page body also by the lines visible on it; its label is its name.
-      resolved = resolved.filter((e) =>
-        e.label?.toLowerCase().includes(q) || e.locator?.uia?.visibleText?.toLowerCase().includes(q));
+      resolved = resolved.filter((e) => entityMatchesQuery(e, q));
       queryFoundNothing = read > 0 && resolved.length === 0;
     }
 
@@ -798,6 +810,7 @@ export class DesktopFacade {
       const view: EntityView = {
         entityId: e.entityId,
         label: e.label,
+        ...(e.labelInferred === true && { labelInferred: true as const }),
         role: e.role,
         confidence: e.confidence,
         sources: [...e.sources],
@@ -1284,7 +1297,8 @@ export class DesktopFacade {
   validateLeaseOnly(lease: EntityLease): LeaseValidationResult {
     const session = this.registry.getByViewId(lease.viewId, this.opts.nowFn);
     if (!session) {
-      return { ok: false, reason: "entity_not_found" };
+      // internal #361: a view a later discover replaced is "re-run discover", not "the element is gone".
+      return { ok: false, reason: this.registry.isReplacedViewId(lease.viewId) ? "generation_mismatch" : "entity_not_found" };
     }
     return session.leaseStore.validate(lease, session.generation, session.entities);
   }
@@ -1302,7 +1316,12 @@ export class DesktopFacade {
     // could find its session evicted at the moment of touch.
     const session = this.registry.getByViewId(input.lease.viewId, this.opts.nowFn);
     if (!session) {
-      return { ok: false, reason: "entity_not_found", diff: [] };
+      // internal #361: as in validateLeaseOnly.
+      return {
+        ok: false,
+        reason: this.registry.isReplacedViewId(input.lease.viewId) ? "lease_generation_mismatch" : "entity_not_found",
+        diff: [],
+      };
     }
     try {
       return await session.loop.touch(input);

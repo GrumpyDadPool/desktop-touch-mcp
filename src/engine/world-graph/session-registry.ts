@@ -17,7 +17,16 @@ import { resolveCandidates } from "./resolver.js";
 // ── Target identification ─────────────────────────────────────────────────────
 
 /** Subset of DesktopSeeInput.target; defined here to avoid circular import. */
-export type TargetSpec = { windowTitle?: string; hwnd?: string; tabId?: string };
+export type TargetSpec = {
+  windowTitle?: string;
+  hwnd?: string;
+  tabId?: string;
+  /**
+   * macOS only: a CGWindowID (internal #265). Not an hwnd, so nothing that reads a Win32 window by
+   * its handle sees it; set by the Mac tools alone, which read it back in their provider.
+   */
+  macWindowId?: string;
+};
 
 
 /**
@@ -49,6 +58,28 @@ export function parseTargetHwnd(target: TargetSpec | undefined): bigint | undefi
   // One rule, `parseWindowHandle` (aim.ts): it was a second copy kept in step by a test, and each round of
   // internal #303 had to edit both (Opus review of #855). aim.ts imports nothing, so this is no cycle.
   return parseWindowHandle(target?.hwnd);
+}
+
+/**
+ * The session key for a target: the one rule `SessionRegistry.resolveKey` and the visual lanes'
+ * keys share (internal #215; the visual provider and the OCR adapter kept their own copies keyed by
+ * the handle's spelling, gate 2 on #917).
+ *
+ * Priority: macWindowId (macOS) > hwnd > tabId > windowTitle > default. The hwnd counts only when `parseTargetHwnd` takes
+ * it (internal #310), and it is keyed by its parsed value in decimal, not as spelled, so `"500"` and
+ * `"0x1F4"` are one key. The value is `parseTargetHwnd`'s as it is (not cut to 32 bits): the title
+ * lookup and the title-mismatch check compare against that value (agy on #917), and a sign-extended
+ * handle with bit 31 set was not seen on a real machine (internal #314: 0 of 636). An unusable hwnd
+ * with nothing else keeps its spelling.
+ */
+export function targetSessionKey(target?: TargetSpec): TargetSessionKey {
+  if (target?.macWindowId) return `window:mac:${target.macWindowId}`;
+  const handle = parseTargetHwnd(target);
+  if (handle !== undefined) return `window:${handle.toString()}`;
+  if (target?.tabId)       return `tab:${target.tabId}`;
+  if (target?.windowTitle) return `title:${target.windowTitle}`;
+  if (target?.hwnd)        return `window:${target.hwnd}`;
+  return "window:__default__";
 }
 
 /**
@@ -109,8 +140,8 @@ const MODAL_CONTROL_TYPE = "Window";
  * in this codebase serve different layers and intentionally use different
  * signals:
  *
- *   - `desktop-state.ts::MODAL_RE` — window-title regex; surface-level
- *     "is there a window with 'dialog' / 'confirm' / '警告' in its title".
+ *   - `desktop_state.hasModal` (`desktop-state.ts`) — window state, no target: a window on screen
+ *     is disabled, or an ownerless `#32770` reads like a dialog (`MODAL_RE`; internal #269).
  *   - `classifyModal` (this function) — UIA-tree based; both pre-touch
  *     `blockingElement` resolution and post-touch `modal_appeared` /
  *     `modal_dismissed` diff detection.
@@ -127,6 +158,15 @@ export function classifyModal(
 ): boolean {
   if (context === "pre-touch" && options?.excludeSelf?.entityId === entity.entityId) return false;
   if (!isUiaWindow(entity)) return false;
+  // Internal #321 — a modal does not block what is inside it. MEASURED win2 (2026-10-30, Chrome): a
+  // page's side panel with role="dialog" aria-modal="true" reads as a UIA `Window` with IsModal true,
+  // and an act on the panel's own textarea was refused naming the panel. Inside means below it in the
+  // tree the read walked (`locator.uia.path`), not within its rect: an owned dialog is listed in its
+  // owner's tree over the owner's controls, and those it does block. A path either side did not record
+  // decides nothing.
+  const target = context === "pre-touch" ? options?.excludeSelf : undefined;
+  const windowPath = entity.locator?.uia?.path;
+  if (windowPath && target?.locator?.uia?.path?.startsWith(windowPath + "/")) return false;
   // internal #211 (C) — a window that says it is NOT modal is not one. win2 measured
   // `WindowPattern.IsModal` on real windows (S6, 2026-09-29): `true` on a Win32 save dialog, a
   // MessageBox and WinForms / WPF `ShowDialog`; `false` on a modeless Find/Replace (its owner stays
@@ -308,11 +348,17 @@ export class SessionRegistry {
   private readonly sessions = new Map<TargetSessionKey, SessionState>();
   /** viewId → key index so touch() can find the issuing session. */
   private readonly viewIdIndex = new Map<string, TargetSessionKey>();
+  /**
+   * internal #361 — viewIds that a later discover of the same target replaced, with their session's
+   * key. Bounded (oldest dropped first), and dropped with their session on eviction. Only to tell a
+   * lease from a replaced view ("re-run discover") from one whose view was never seen or was evicted.
+   */
+  private readonly retiredViewIds = new Map<string, TargetSessionKey>();
 
   /**
    * Derive a stable session key from a target spec.
    *
-   * Priority: hwnd > tabId > windowTitle > default.
+   * Priority: macWindowId (macOS) > hwnd > tabId > windowTitle > default.
    * NOTE: `title:` keys are unstable — window titles can change (e.g. document rename,
    * tab title update). Prefer `hwnd` or `tabId` when available to avoid orphaned sessions.
    *
@@ -320,13 +366,13 @@ export class SessionRegistry {
    * providers' target from this key alone, so `window:-1` beside a title became `{hwnd:"-1"}` and
    * the UIA lane read `@active` instead of the title the caller sent. An unusable hwnd with nothing
    * else keeps its own key, as before; the tool refuses that call before it gets here (#831).
+   *
+   * The key carries the window the handle names, not its spelling (internal #215): see
+   * `targetSessionKey`. A read under any spelling makes the leases from the others stale. The
+   * providers then get the target rebuilt from this key, so a hex hwnd comes back as decimal.
    */
   resolveKey(target?: TargetSpec): TargetSessionKey {
-    if (target?.hwnd && parseTargetHwnd(target) !== undefined) return `window:${target.hwnd}`;
-    if (target?.tabId)       return `tab:${target.tabId}`;
-    if (target?.windowTitle) return `title:${target.windowTitle}`;
-    if (target?.hwnd)        return `window:${target.hwnd}`;
-    return "window:__default__";
+    return targetSessionKey(target);
   }
 
   /**
@@ -366,17 +412,39 @@ export class SessionRegistry {
    * The old viewId is removed from the index to prevent unbounded growth during
    * frequent `see()` calls on the same target.
    *
-   * Stale leases (pointing to `oldViewId`) still safely fail — but as **`entity_not_found`**, not
-   * as `generation_mismatch`: the old id is DELETED from the index here, so `getByViewId` answers
-   * undefined and `validateLeaseOnly` returns before `LeaseStore.validate` ever sees the
-   * generation. The older wording said `generation_mismatch`, and internal#125's advice text
-   * inherited that claim before the Opus review caught it (2026-09-18). `generation_mismatch` is
-   * reachable, but by other routes — a concurrent act inside an in-flight `see()`, or a caller
-   * passing a `targetGeneration` that did not come from a lease.
+   * Stale leases (pointing to `oldViewId`) still fail: the old id is DELETED from the index here,
+   * so `getByViewId` answers undefined, and a lease from it is never validated against the new view.
+   * The old id is kept in `retiredViewIds` so the facade can answer `generation_mismatch` ("re-run
+   * discover") for it rather than `entity_not_found` (internal #361; before that it was
+   * `entity_not_found`, whose advice says the element may have gone).
    */
   replaceViewId(oldViewId: string | undefined, newViewId: string, key: TargetSessionKey): void {
     if (oldViewId) this.viewIdIndex.delete(oldViewId);
+    // Retired only while its session lives: a see() whose session was evicted mid-read must not make
+    // its old view look replaced once the key is recreated (gate 2 on #938).
+    if (oldViewId && oldViewId !== newViewId && this.sessions.has(key)) {
+      this.retiredViewIds.delete(oldViewId);
+      this.retiredViewIds.set(oldViewId, key);
+      while (this.retiredViewIds.size > SessionRegistry.MAX_RETIRED_VIEW_IDS) {
+        const oldest = this.retiredViewIds.keys().next().value;
+        if (oldest === undefined) break;
+        this.retiredViewIds.delete(oldest);
+      }
+    }
+    this.retiredViewIds.delete(newViewId);
     this.viewIdIndex.set(newViewId, key);
+  }
+
+  /** How many replaced viewIds are remembered (internal #361). */
+  static readonly MAX_RETIRED_VIEW_IDS = 256;
+
+  /**
+   * internal #361 — was this viewId replaced by a later discover of a session that is still alive?
+   * False for a viewId never seen, one whose session was evicted, or one dropped from the bound.
+   */
+  isReplacedViewId(viewId: string): boolean {
+    const key = this.retiredViewIds.get(viewId);
+    return key !== undefined && this.sessions.has(key);
   }
 
   /**
@@ -390,6 +458,9 @@ export class SessionRegistry {
         this.sessions.delete(key);
         for (const [vid, k] of this.viewIdIndex) {
           if (k === key) this.viewIdIndex.delete(vid);
+        }
+        for (const [vid, k] of this.retiredViewIds) {
+          if (k === key) this.retiredViewIds.delete(vid);
         }
       }
     }

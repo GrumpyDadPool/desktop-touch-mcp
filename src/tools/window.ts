@@ -1,12 +1,13 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { getActiveWindow } from "../engine/nutjs.js";
-import { getWindowTitleW, enumWindowsInZOrder, restoreAndFocusWindow, isExcludedWindowHandle } from "../engine/win32.js";
+import { getWindowTitleW, enumWindowsInZOrder, restoreAndFocusWindow, isExcludedWindowHandle, windowIsAlive, getForegroundHwnd } from "../engine/win32.js";
+import { parseWindowHandle } from "../engine/aim.js";
 import { getVirtualDesktopStatus } from "../engine/uia-bridge.js";
 import { updateWindowCache } from "../engine/window-cache.js";
 import { listTabs, activateTab, DEFAULT_CDP_PORT } from "../engine/cdp-bridge.js";
 import type { ToolResult } from "./_types.js";
-import { failWith } from "./_errors.js";
+import { failWith, failCode, failArgs } from "./_errors.js";
 import { titleMatchesShownFirst } from "./_title-pick.js";
 import { coercedBoolean } from "./_coerce.js";
 import { withRichNarration } from "./_narration.js";
@@ -21,8 +22,14 @@ export const getWindowsSchema = {};
 export const getActiveWindowSchema = {};
 
 export const focusWindowSchema = {
-  title: z.string().describe(
-    "Partial window title to search for (case-insensitive). A shown window (a minimised one counts) is taken before a hidden one with the same text; a hidden one — on another virtual desktop — only when nothing shown matches."
+  title: z.string().optional().describe(
+    "Partial window title to search for (case-insensitive). A shown window (a minimised one counts) is taken before a hidden one with the same text; a hidden one — on another virtual desktop — only when nothing shown matches. Pass title or hwnd."
+  ),
+  // internal #401 — the one window a refusal or desktop_discover named, exactly: two browser windows can
+  // show the same title, and a title match takes the first in z-order.
+  hwnd: z.string().optional().describe(
+    "Direct window handle ID (takes precedence over title): that window and no other. " +
+    "Obtain from desktop_discover response (windows[].hwnd) or a refusal's suggest. String type to avoid 64-bit precision issues."
   ),
   chromeTabUrlContains: z.string().optional().describe(
     "When set, activate the Chrome/Edge tab whose URL contains this substring before focusing the window. " +
@@ -106,12 +113,14 @@ export const getActiveWindowHandler = async (): Promise<ToolResult> => {
 };
 
 export const focusWindowHandler = async ({
-  title,
+  title: titleArg,
+  hwnd: hwndArg,
   chromeTabUrlContains,
   cdpPort,
   forceFocus,
 }: {
-  title: string;
+  title?: string;
+  hwnd?: string;
   chromeTabUrlContains?: string;
   cdpPort: number;
   forceFocus?: boolean;
@@ -119,11 +128,25 @@ export const focusWindowHandler = async ({
   // Issue #197: caller-explicit forceFocus wins; otherwise honor the env
   // override (same convention as keyboard / mouse_click / terminal_send).
   const force = forceFocus ?? (process.env.DESKTOP_TOUCH_FORCE_FOCUS === "1");
+  // internal #401 — an empty hwnd is no hwnd, as everywhere else (gate 2 on #970).
+  if (hwndArg !== undefined && hwndArg !== "") {
+    return focusByHwnd(hwndArg, chromeTabUrlContains, force);
+  }
+  if (titleArg === undefined) {
+    return failArgs("pass title (part of the window's title) or hwnd (desktop_discover's windows[].hwnd).", "focus_window");
+  }
+  const title = titleArg;
   try {
     // If chromeTabUrlContains is set, activate the matching Chrome tab first via CDP
     let activatedTab: string | undefined;
     let cdpUnavailable: boolean | undefined;
+    const query = title.toLowerCase();
+    // Internal #320 — the windows the title names BEFORE a tab is activated. A browser window's title
+    // is its showing tab's, so a title copied from it stops matching once another tab is activated:
+    // the tab was switched and the reply was WindowNotFound (win2, Edge, #872's round).
+    let namedBefore: ReadonlySet<unknown> = new Set();
     if (chromeTabUrlContains) {
+      namedBefore = new Set(titleMatchesShownFirst(enumWindowsInZOrder(), query).map((w) => w.hwnd));
       try {
         const tabs = await listTabs(cdpPort);
         const target = tabs.find(
@@ -144,11 +167,17 @@ export const focusWindowHandler = async ({
     // Use enumWindowsInZOrder (Win32-based) so minimized windows are also included.
     const windows = enumWindowsInZOrder();
     updateWindowCache(windows);
-    const query = title.toLowerCase();
 
     // A shown window before a hidden one with the same title: a minimised packaged app's frozen
     // content is listed above its frame, and bringing it forward fails (`_title-pick.ts`).
-    for (const win of titleMatchesShownFirst(windows, query)) {
+    // Internal #320 — then a window the title named before the activation, now showing the activated
+    // tab. Only one showing it: with two browser windows, the other one is not where the tab is.
+    const matched = titleMatchesShownFirst(windows, query);
+    // An untitled tab names no window, so it follows none.
+    const followed = !activatedTab ? [] : windows.filter(
+      (w) => namedBefore.has(w.hwnd) && !matched.includes(w) && w.title.includes(activatedTab!),
+    );
+    for (const win of [...matched, ...followed]) {
 
       // ── Issue #197: foreground-transfer auto-escalation ─────────────────
       // Pre-fix behaviour was: call SetForegroundWindow once and return
@@ -158,10 +187,10 @@ export const focusWindowHandler = async ({
       // server proxied by another process), so callers got ok:true +
       // windowChanged:false and acted on the wrong target.
       //
-      // New contract (mirrors keyboard.ts:344-395 focusWindowForKeyboard):
+      // New contract (mirrors focusWindowForKeyboard in keyboard.ts):
       //   1. Try restoreAndFocusWindow(hwnd, { force }) — honors caller
-      //      flag (or DESKTOP_TOUCH_FORCE_FOCUS env). SW_RESTORE is a
-      //      no-op for non-minimized windows.
+      //      flag (or DESKTOP_TOUCH_FORCE_FOCUS env). SW_RESTORE goes
+      //      only to a minimized window, so a maximized one stays maximized.
       //   2. Wait 100ms for the window manager to settle.
       //   3. Re-enum and check whether the target hwnd is now isActive.
       //   4. If not, and the first attempt was NOT force, escalate to
@@ -221,11 +250,83 @@ export const focusWindowHandler = async ({
       };
     }
 
-    return failWith(`Window not found: "${title}"`, "focus_window", { title });
+    // The tab may have been switched all the same; say which, so a retry by its title can follow.
+    return failWith(`Window not found: "${title}"`, "focus_window", { title, ...(activatedTab !== undefined && { activatedTab }) });
   } catch (err) {
     return failWith(err, "focus_window", { title });
   }
 };
+
+/**
+ * internal #401 — focus_window by hwnd: exactly that window. Probed directly, not looked up in
+ * `enumWindowsInZOrder`, which leaves out windows with no title — the ones a title cannot name
+ * (gate 2 on #970). Confirmed by the foreground handle for the same reason.
+ */
+async function focusByHwnd(raw: string, chromeTabUrlContains: string | undefined, force: boolean): Promise<ToolResult> {
+  if (chromeTabUrlContains !== undefined) {
+    // chromeTabUrlContains picks the window by its tab: it would switch a tab in whichever browser window
+    // has it, which need not be this one (gate 2 on #970).
+    return failArgs(
+      "pass hwnd or chromeTabUrlContains, not both: chromeTabUrlContains finds the window by its tab, which may be in another window. To show a tab of this window, focus it by hwnd, then use browser_open and browser_navigate.",
+      "focus_window",
+      { hwnd: raw },
+    );
+  }
+  const hwnd = parseWindowHandle(raw);
+  if (hwnd === undefined) {
+    return failArgs(`hwnd "${raw}" is not a window handle: pass it as desktop_discover's windows[].hwnd gives it (decimal, or hex with 0x).`, "focus_window", { hwnd: raw });
+  }
+  try {
+    if (isExcludedWindowHandle(hwnd)) {
+      return failWith(new Error("WindowExcluded: target window belongs to the desktop-touch key locker and is not addressable by automation tools (the secure credential dialog is excluded by design)"), "focus_window", { hwnd: raw });
+    }
+    // false only when Windows answered that it is not a window; undefined (could not ask) goes on.
+    if (windowIsAlive(hwnd) === false) {
+      return failCode("WindowNotFound", `focus_window: Window not found: hwnd ${raw} names no window (it may have closed). Nothing was focused.`, {
+        suggest: [
+          "Call desktop_discover: its windows[] lists each window's current hwnd and title. Retry with the hwnd of the window you meant: focus_window({ hwnd }).",
+          "If the app is still launching, use wait_until(condition='window_appears') first.",
+        ],
+        context: { hwnd: raw },
+      });
+    }
+    const title = (() => { try { return getWindowTitleW(hwnd); } catch { return ""; } })();
+    let region = restoreAndFocusWindow(hwnd, { force });
+    await new Promise<void>((r) => setTimeout(r, 100));
+    let reached = getForegroundHwnd() === hwnd;
+    let escalated = false;
+    if (!reached && !force) {
+      region = restoreAndFocusWindow(hwnd, { force: true });
+      await new Promise<void>((r) => setTimeout(r, 100));
+      reached = getForegroundHwnd() === hwnd;
+      escalated = true;
+    }
+    if (!reached) {
+      const front = getForegroundHwnd();
+      return failWith(new Error("ForegroundRestricted"), "focus_window", {
+        hwnd: raw,
+        hint: "Win11 refused both default SetForegroundWindow and the AttachThreadInput escalation",
+        attemptedForce: force,
+        autoEscalated: escalated,
+        ...(front !== null && { actualForeground: (() => { try { return getWindowTitleW(front); } catch { return ""; } })() }),
+      });
+    }
+    return {
+      content: [{
+        type: "text" as const,
+        text: JSON.stringify({
+          ok: true,
+          focused: title,
+          hwnd: raw,
+          region,
+          ...(escalated && { hints: { forceFocusEscalated: true } }),
+        }),
+      }],
+    };
+  } catch (err) {
+    return failWith(err, "focus_window", { hwnd: raw });
+  }
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Registration
@@ -260,7 +361,9 @@ export const focusWindowHandler = async ({
 export const focusWindowRegistrationSchema = withEnvelopeIncludeSchema(focusWindowSchema);
 
 export const focusWindowRegistrationHandler = makeCommitWrapper(
-  withRichNarration("focus_window", focusWindowHandler, { windowTitleKey: "title" }) as (args: Record<string, unknown>) => Promise<ToolResult>,
+  // internal #401 — hwnd decides the window instead of the title (the handler branches on it first), so a
+  // title passed beside it names nothing the call acted on.
+  withRichNarration("focus_window", focusWindowHandler, { windowTitleKey: "title", supersedingKeys: ["hwnd"] }) as (args: Record<string, unknown>) => Promise<ToolResult>,
   "focus_window",
   {
     // leaseValidator omitted = lease-less commit variant
@@ -277,7 +380,7 @@ export function registerWindowTools(server: McpServer): void {
 
   server.tool(
     "focus_window",
-    "Bring a window to the foreground by partial title match (case-insensitive). Use when a tool does not accept a windowTitle param, or when you need to switch focus before a sequence of actions. Use chromeTabUrlContains to activate a specific Chrome/Edge tab by URL substring before focusing — only the active tab's title appears in the windows list. If CDP is unavailable, chromeTabUrlContains is silently skipped — check response.hints.warnings. Returns WindowNotFound if no match exists; call desktop_discover to see available titles. Caveats: On some apps focus may be immediately stolen back (modal dialogs, UAC prompts) — verify with desktop_state after focusing. Win11 foreground refusal (UIPI cross-elevation / admin-only target / call from a background process or service) returns code:'ForegroundRestricted' ok:false instead of silently failing — recover by switching to a tool that does not require foreground transfer: desktop_act / click_element use UIA InvokePattern (no foreground needed); keyboard BG path bypasses foreground for terminal-class targets only (Windows Terminal / cmd / PowerShell — keyboard with windowTitle on non-terminal apps still hits the same ForegroundRestricted refusal). browser_* tools target by tabId/selector, not windowTitle.",
+    "Bring a window to the foreground by partial title match (case-insensitive), or exactly by hwnd (from desktop_discover's windows[].hwnd, or a refusal's suggest). Use when a tool does not accept a windowTitle param, or when you need to switch focus before a sequence of actions. Use chromeTabUrlContains to activate a specific Chrome/Edge tab by URL substring before focusing — only the active tab's title appears in the windows list. If CDP is unavailable, chromeTabUrlContains is silently skipped — check response.hints.warnings. Returns WindowNotFound if no match exists; call desktop_discover to see available titles. Caveats: On some apps focus may be immediately stolen back (modal dialogs, UAC prompts) — verify with desktop_state after focusing. Win11 foreground refusal (UIPI cross-elevation / admin-only target / call from a background process or service) returns code:'ForegroundRestricted' ok:false instead of silently failing — recover by switching to a tool that does not require foreground transfer: desktop_act / click_element use UIA InvokePattern (no foreground needed); keyboard BG path bypasses foreground for terminal-class targets only (Windows Terminal / cmd / PowerShell — keyboard with windowTitle on non-terminal apps still hits the same ForegroundRestricted refusal). browser_* tools target by tabId/selector, not windowTitle.",
     focusWindowRegistrationSchema,
     focusWindowRegistrationHandler as typeof focusWindowHandler
   );

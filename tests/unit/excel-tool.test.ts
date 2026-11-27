@@ -16,7 +16,11 @@
  * - `codeDeclaresMacro` handles whitespace, modifiers, and special-char names
  */
 
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { mkdtempSync, mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname } from "node:path";
+import { join } from "node:path";
 
 // Mock the native-engine surface BEFORE importing the handler so the
 // in-memory binding picks up the stub. Use `importOriginal` to preserve
@@ -35,7 +39,7 @@ vi.mock("../../src/engine/native-engine.js", async (importOriginal) => {
     excelWorkbookSaveAs: vi.fn(),
     excelWorkbookClose: vi.fn(),
     excelVbaModuleAdd: vi.fn(),
-    excelMacroRun: vi.fn(),
+    excelMacroRun: vi.fn(() => "OK"),
     excelCheckAccessVbom: vi.fn(() => ({
       trusted: true,
       lockedByPolicy: false,
@@ -45,7 +49,7 @@ vi.mock("../../src/engine/native-engine.js", async (importOriginal) => {
   return { ...actual, nativeExcel: stub };
 });
 
-import { excelHandler, excelSchema, codeDeclaresMacro } from "../../src/tools/excel.js";
+import { excelHandler, excelSchema, codeDeclaresMacro, withRunGuard, requiredParamsOf } from "../../src/tools/excel.js";
 import { nativeExcel } from "../../src/engine/native-engine.js";
 
 function parseResult(r: { content: { type: string; text: string }[] }) {
@@ -183,6 +187,22 @@ describe("excelHandler — check_access_vbom", () => {
 });
 
 describe("excelHandler — run_vba", () => {
+  // run_vba now sweeps and removes workbooks in %LOCALAPPDATA%\desktop-touch-mcp\trusted-vba (internal #336):
+  // never the developer's real folder.
+  let appData = "";
+  beforeEach(async () => {
+    const { mkdtempSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    appData = mkdtempSync(join(tmpdir(), "dt-lad-run-"));
+    vi.stubEnv("LOCALAPPDATA", appData);
+  });
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    const { rmSync } = await import("node:fs");
+    rmSync(appData, { recursive: true, force: true });
+  });
+
   it("fails fast with VbaMacroNotFound when code lacks the Sub", async () => {
     const result = await excelHandler({
       action: "run_vba",
@@ -257,17 +277,18 @@ describe("excelHandler — run_vba", () => {
     expect(nativeExcel!.excelSessionSpawn).toHaveBeenCalledTimes(1);
     expect(nativeExcel!.excelSetVisible).toHaveBeenCalledWith(42, false);
     expect(nativeExcel!.excelWorkbookAddNew).toHaveBeenCalledWith(42);
+    // The module is never named after the macro (Application.Run would name the module: win2, #895).
     expect(nativeExcel!.excelVbaModuleAdd).toHaveBeenCalledWith(
       42,
-      "DesktopTouchAdHoc",
-      SAMPLE_MACRO
+      "DesktopTouchModule",
+      withRunGuard(SAMPLE_MACRO, "DesktopTouchAdHoc")
     );
     expect(nativeExcel!.excelWorkbookSaveAs).toHaveBeenCalledWith(
       42,
       expect.stringContaining(".xlsm"),
       52
     );
-    expect(nativeExcel!.excelMacroRun).toHaveBeenCalledWith(42, "DesktopTouchAdHoc");
+    expect(nativeExcel!.excelMacroRun).toHaveBeenCalledWith(42, "DesktopTouchRunGuard", 30_000);
     expect(nativeExcel!.excelWorkbookClose).toHaveBeenCalledWith(42, false);
     expect(nativeExcel!.excelSessionClose).toHaveBeenCalledWith(42);
   });
@@ -287,8 +308,49 @@ describe("excelHandler — run_vba", () => {
     const body = parseResult(result);
     expect(body.ok).toBe(false);
     expect(body.code).toBe("VbaMacroExecutionFailed");
-    // The cleanup must still run.
+    // The cleanup must still run: the workbook is closed first, so the session close can quit Excel (#345).
+    expect(nativeExcel!.excelWorkbookClose).toHaveBeenCalledWith(42, false);
     expect(nativeExcel!.excelSessionClose).toHaveBeenCalledWith(42);
+    expect(vi.mocked(nativeExcel!.excelWorkbookClose!).mock.invocationCallOrder[0]).toBeLessThan(
+      vi.mocked(nativeExcel!.excelSessionClose!).mock.invocationCallOrder[0]
+    );
+  });
+
+  it("a workbook close that throws after a failed run keeps the run's error and still closes the session (#345)", async () => {
+    vi.mocked(nativeExcel!.excelMacroRun!).mockImplementationOnce(() => {
+      throw new Error("VbaMacroExecutionFailed: Application.Run failed (HRESULT=0x800a03ec): ...");
+    });
+    vi.mocked(nativeExcel!.excelWorkbookClose!).mockImplementationOnce(() => {
+      throw new Error("ComCallFailed: unexpected VARIANT shape: no workbook was added in this session");
+    });
+    const result = await excelHandler({
+      action: "run_vba",
+      code: SAMPLE_MACRO,
+      macroName: "DesktopTouchAdHoc",
+      visible: false,
+    });
+    const body = parseResult(result);
+    expect(body.ok).toBe(false);
+    expect(body.code).toBe("VbaMacroExecutionFailed");
+    expect(nativeExcel!.excelSessionClose).toHaveBeenCalledWith(42);
+  });
+
+  it("a visible run that failed keeps its workbook on screen; a visible run that ran closes it (#345)", async () => {
+    vi.mocked(nativeExcel!.excelMacroRun!).mockImplementationOnce(() => {
+      throw new Error("VbaMacroExecutionFailed: Application.Run failed (HRESULT=0x800a03ec): ...");
+    });
+    const failed = parseResult(
+      await excelHandler({ action: "run_vba", code: SAMPLE_MACRO, macroName: "DesktopTouchAdHoc", visible: true })
+    );
+    expect(failed.code).toBe("VbaMacroExecutionFailed");
+    expect(nativeExcel!.excelWorkbookClose).not.toHaveBeenCalled();
+    expect(nativeExcel!.excelSessionClose).toHaveBeenCalledWith(42);
+
+    const ran = parseResult(
+      await excelHandler({ action: "run_vba", code: SAMPLE_MACRO, macroName: "DesktopTouchAdHoc", visible: true })
+    );
+    expect(ran.ok).toBe(true);
+    expect(nativeExcel!.excelWorkbookClose).toHaveBeenCalledWith(42, false);
   });
 
   it("cleans up the session even when SaveAs throws", async () => {
@@ -306,6 +368,272 @@ describe("excelHandler — run_vba", () => {
     const body = parseResult(result);
     expect(body.ok).toBe(false);
     expect(body.code).toBe("VbaModuleAuthoringFailed");
+    expect(nativeExcel!.excelWorkbookClose).toHaveBeenCalledWith(42, false);
     expect(nativeExcel!.excelSessionClose).toHaveBeenCalledWith(42);
+  });
+});
+
+// internal #336: run_vba's workbooks do not stay in the trusted folder.
+describe("run_vba workbook cleanup (internal #336)", () => {
+  it("sweeps only dt_vba_*.xlsm files (and their ~$ owner files) older than six hours", async () => {
+    const { mkdtempSync, writeFileSync, utimesSync, existsSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { sweepLeftoverWorkbooks } = await import("../../src/tools/excel.js");
+    const dir = mkdtempSync(join(tmpdir(), "dt-vba-"));
+    try {
+      const now = Date.now();
+      const old = join(dir, "dt_vba_1.xlsm");
+      const lock = join(dir, "~$dt_vba_1.xlsm");
+      const fresh = join(dir, "dt_vba_2.xlsm");
+      const other = join(dir, "mine.xlsm");
+      for (const p of [old, lock, fresh, other]) writeFileSync(p, "");
+      const sevenHours = new Date(now - 7 * 60 * 60_000);
+      for (const p of [old, lock, other]) utimesSync(p, sevenHours, sevenHours);
+      utimesSync(fresh, new Date(now - 60 * 60_000), new Date(now - 60 * 60_000)); // an hour: a long run elsewhere
+      sweepLeftoverWorkbooks(dir, now);
+      expect(existsSync(old)).toBe(false);
+      expect(existsSync(lock)).toBe(false);
+      expect(existsSync(fresh)).toBe(true); // a run in progress
+      expect(existsSync(other)).toBe(true); // not ours
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a run_vba leaves no workbook in the trusted folder", async () => {
+    const { mkdtempSync, writeFileSync, readdirSync, rmSync, mkdirSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const appData = mkdtempSync(join(tmpdir(), "dt-lad-"));
+    vi.stubEnv("LOCALAPPDATA", appData);
+    const trusted = join(appData, "desktop-touch-mcp", "trusted-vba");
+    mkdirSync(trusted, { recursive: true });
+    // Earlier cases that return before the native calls (no LOCALAPPDATA off Windows) leave their
+    // mock*Once implementations queued: start this one clean.
+    vi.mocked(nativeExcel!.excelWorkbookSaveAs!).mockReset();
+    vi.mocked(nativeExcel!.excelMacroRun!).mockReset();
+    vi.mocked(nativeExcel!.excelMacroRun!).mockImplementation(() => "OK");
+    // The native SaveAs writes the file; the mock does the same.
+    vi.mocked(nativeExcel!.excelWorkbookSaveAs!).mockImplementationOnce((_s: unknown, path: unknown) => {
+      writeFileSync(path as string, "");
+      return undefined as never;
+    });
+    try {
+      const body = parseResult(await excelHandler({ action: "run_vba", code: SAMPLE_MACRO, macroName: "DesktopTouchAdHoc", visible: false }));
+      expect(body.ok).toBe(true);
+      expect(readdirSync(trusted)).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(appData, { recursive: true, force: true });
+    }
+  });
+
+  it("removes the run's workbook, and a missing one is fine", async () => {
+    const { mkdtempSync, writeFileSync, existsSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { removeWorkbookSoon } = await import("../../src/tools/excel.js");
+    const dir = mkdtempSync(join(tmpdir(), "dt-vba-"));
+    try {
+      const p = join(dir, "dt_vba_3.xlsm");
+      writeFileSync(p, "");
+      removeWorkbookSoon(p, [0]);
+      expect(existsSync(p)).toBe(false);
+      expect(() => removeWorkbookSoon(p, [0])).not.toThrow();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("vbaModuleNameFor (#895)", () => {
+  it("is never the macro's own name", async () => {
+    const { vbaModuleNameFor } = await import("../../src/tools/excel.js");
+    expect(vbaModuleNameFor("DesktopTouchAdHoc")).toBe("DesktopTouchModule");
+    expect(vbaModuleNameFor("DesktopTouchModule")).toBe("DesktopTouchModule2");
+    expect(vbaModuleNameFor("desktoptouchmodule")).toBe("DesktopTouchModule2");
+  });
+});
+
+// internal #350: a runtime error in the macro showed a VBA dialog over a hidden Excel and run_vba never
+// returned. The macro now runs inside a guard that answers "OK" or "ERR <n>: <text>", and the native run
+// ends this run's Excel after timeoutSeconds.
+describe("run_vba guard and timeout (internal #350)", () => {
+  const run = (extra: Record<string, unknown> = {}) =>
+    excelHandler({ action: "run_vba", code: SAMPLE_MACRO, ...extra } as never).then(parseResult);
+  const inTrustedDir = () => {
+    const appData = mkdtempSync(join(tmpdir(), "dt-350-"));
+    vi.stubEnv("LOCALAPPDATA", appData);
+    mkdirSync(join(appData, "desktop-touch-mcp", "trusted-vba"), { recursive: true });
+  };
+  beforeEach(() => {
+    inTrustedDir();
+    vi.mocked(nativeExcel!.excelMacroRun!).mockReset();
+  });
+
+  it("the guard calls the macro under On Error and answers OK or ERR", () => {
+    const g = withRunGuard("Private Sub Foo()\r\nEnd Sub", "Foo");
+    expect(g.startsWith("Private Sub Foo()\r\nEnd Sub\r\n")).toBe(true);
+    expect(g).toContain("Public Function DesktopTouchRunGuard() As String");
+    expect(g).toContain("On Error GoTo DesktopTouchRunGuardFailed");
+    expect(g).toMatch(/\r\n {4}Foo\r\n/);
+    expect(g).toContain('DesktopTouchRunGuard = "OK"');
+    expect(g).toContain('DesktopTouchRunGuard = "ERR " & Err.Number & ": " & Err.Description');
+  });
+
+  it("passes timeoutSeconds to the native run in milliseconds", async () => {
+    vi.mocked(nativeExcel!.excelMacroRun!).mockImplementation(() => "OK");
+    const r = await run({ timeoutSeconds: 5 });
+    expect(r.ok).toBe(true);
+    expect(nativeExcel!.excelMacroRun).toHaveBeenCalledWith(42, "DesktopTouchRunGuard", 5_000);
+  });
+
+  it("a runtime error comes back as VbaMacroExecutionFailed with its number and text, and a hidden run closes its workbook", async () => {
+    vi.mocked(nativeExcel!.excelMacroRun!).mockImplementation(() => "ERR 1000: boom");
+    const r = await run();
+    expect(r.ok).toBe(false);
+    expect(r.code).toBe("VbaMacroExecutionFailed");
+    expect(r.error).toContain("runtime error 1000: boom");
+    expect(r.context).toMatchObject({ vbaErrorNumber: 1000, vbaErrorDescription: "boom" });
+    expect(nativeExcel!.excelWorkbookClose).toHaveBeenCalledWith(42, false);
+    expect(nativeExcel!.excelSessionClose).toHaveBeenCalledWith(42);
+  });
+
+  it("a visible run whose macro raised keeps its workbook on screen", async () => {
+    vi.mocked(nativeExcel!.excelMacroRun!).mockImplementation(() => "ERR 11: 0 で除算しました。");
+    const r = await run({ visible: true });
+    expect(r.code).toBe("VbaMacroExecutionFailed");
+    expect(nativeExcel!.excelWorkbookClose).not.toHaveBeenCalled();
+    expect(nativeExcel!.excelSessionClose).toHaveBeenCalledWith(42);
+  });
+
+  it("a run that returns without the guard's word is not counted as done", async () => {
+    vi.mocked(nativeExcel!.excelMacroRun!).mockImplementation(() => null);
+    const r = await run();
+    expect(r.ok).toBe(false);
+    expect(r.code).toBe("VbaMacroExecutionFailed");
+  });
+
+  it("a native timeout is VbaMacroExecutionFailed and the session is still closed", async () => {
+    vi.mocked(nativeExcel!.excelMacroRun!).mockImplementation(() => {
+      throw new Error("VbaMacroExecutionFailed: the macro did not return within 60 s, so this run's Excel (pid 9) was ended.");
+    });
+    const r = await run();
+    expect(r.code).toBe("VbaMacroExecutionFailed");
+    expect(r.error).toContain("did not return within 60 s");
+    expect(nativeExcel!.excelSessionClose).toHaveBeenCalledWith(42);
+  });
+
+  it("refuses code that declares the guard's name, and the guard's name as macroName, before Excel starts", async () => {
+    const own = await excelHandler({
+      action: "run_vba",
+      code: "Sub DesktopTouchRunGuard()\r\nEnd Sub",
+      macroName: "DesktopTouchRunGuard",
+    } as never).then(parseResult);
+    expect(own.code).toBe("VbaModuleAuthoringFailed");
+    const declared = await excelHandler({
+      action: "run_vba",
+      code: SAMPLE_MACRO + "\r\nFunction DesktopTouchRunGuard()\r\nEnd Function",
+    } as never).then(parseResult);
+    expect(declared.code).toBe("VbaModuleAuthoringFailed");
+    expect(nativeExcel!.excelSessionSpawn).not.toHaveBeenCalled();
+  });
+});
+
+// Gate 2 on #910.
+describe("run_vba guard and timeout: gate 2 on #910", () => {
+  const run = (extra: Record<string, unknown> = {}) =>
+    excelHandler({ action: "run_vba", code: SAMPLE_MACRO, ...extra } as never).then(parseResult);
+  beforeEach(() => {
+    const appData = mkdtempSync(join(tmpdir(), "dt-910-"));
+    vi.stubEnv("LOCALAPPDATA", appData);
+    mkdirSync(join(appData, "desktop-touch-mcp", "trusted-vba"), { recursive: true });
+    vi.mocked(nativeExcel!.excelMacroRun!).mockReset();
+    vi.mocked(nativeExcel!.excelMacroRun!).mockImplementation(() => "OK");
+  });
+
+  it("a hidden run is timed at 30 s by default, under the MCP SDK's 60 s request timeout", async () => {
+    await run();
+    expect(nativeExcel!.excelMacroRun).toHaveBeenCalledWith(42, "DesktopTouchRunGuard", 30_000);
+  });
+
+  it("a visible run is not timed unless timeoutSeconds is given", async () => {
+    await run({ visible: true });
+    expect(nativeExcel!.excelMacroRun).toHaveBeenLastCalledWith(42, "DesktopTouchRunGuard", undefined);
+    await run({ visible: true, timeoutSeconds: 90 });
+    expect(nativeExcel!.excelMacroRun).toHaveBeenLastCalledWith(42, "DesktopTouchRunGuard", 90_000);
+  });
+
+  it("a native build that returns nothing (before the guard) still counts a run as done", async () => {
+    vi.mocked(nativeExcel!.excelMacroRun!).mockImplementation(() => undefined as never);
+    const r = await run();
+    expect(r.ok).toBe(true);
+  });
+
+  it("refuses a Sub with required parameters before Excel starts; Optional and ParamArray pass", async () => {
+    expect(requiredParamsOf("Sub Foo(ByVal n As Long, Optional s As String)", "Foo")).toEqual(["ByVal n As Long"]);
+    expect(requiredParamsOf("Private Sub Foo(Optional s As String, ParamArray rest())", "Foo")).toEqual([]);
+    expect(requiredParamsOf("Sub Foo()", "Foo")).toEqual([]);
+    // codex on #910: a comma or a parenthesis inside a default value, and a continued line.
+    expect(requiredParamsOf('Sub Foo(Optional s As String = "a,b")', "Foo")).toEqual([]);
+    expect(requiredParamsOf('Sub Foo(Optional s As String = "a)", Optional t = "say ""x,y""")', "Foo")).toEqual([]);
+    expect(requiredParamsOf("Sub Foo( _\r\n    Optional n As Long = 1, _\r\n    Optional m As Long)", "Foo")).toEqual([]);
+    expect(requiredParamsOf('Sub Foo(Optional s = "a,b", n As Long)', "Foo")).toEqual(["n As Long"]);
+    expect(requiredParamsOf("Sub Foo(arr() As Long)", "Foo")).toEqual(["arr() As Long"]);
+    const r = await excelHandler({
+      action: "run_vba",
+      code: "Sub Foo(ByVal n As Long)\r\nEnd Sub",
+      macroName: "Foo",
+    } as never).then(parseResult);
+    expect(r.code).toBe("VbaModuleAuthoringFailed");
+    expect(r.error).toContain("takes arguments (ByVal n As Long)");
+    expect(nativeExcel!.excelSessionSpawn).not.toHaveBeenCalled();
+  });
+
+  it("refuses the guard's name in any declaration", async () => {
+    for (const decl of [
+      "Private Static Function DesktopTouchRunGuard()\r\nEnd Function",
+      "Public DesktopTouchRunGuard As Long",
+      "Property Get desktoptouchrunguard()\r\nEnd Property",
+    ]) {
+      const r = await run({ code: `${SAMPLE_MACRO}\r\n${decl}` });
+      expect(r.code, decl).toBe("VbaModuleAuthoringFailed");
+    }
+    expect(nativeExcel!.excelSessionSpawn).not.toHaveBeenCalled();
+  });
+
+  it("removes Excel's owner file beside the workbook, which an ended Excel leaves", async () => {
+    const { writeFileSync, existsSync } = await import("node:fs");
+    let owner = "";
+    vi.mocked(nativeExcel!.excelWorkbookSaveAs!).mockImplementationOnce((_s: unknown, path: unknown) => {
+      writeFileSync(path as string, "");
+      owner = join(dirname(path as string), "~$" + basename(path as string));
+      writeFileSync(owner, "");
+      return undefined as never;
+    });
+    vi.mocked(nativeExcel!.excelMacroRun!).mockImplementation(() => {
+      throw new Error("VbaMacroExecutionFailed: the macro did not return within 30 s, so this run's Excel (pid 9) was ended.");
+    });
+    await run();
+    expect(owner).not.toBe("");
+    expect(existsSync(owner)).toBe(false);
+  });
+
+  it("leaves the owner file to Excel when the run was not ended: removing it under a closing Excel held that Excel 60 s", async () => {
+    const { writeFileSync, existsSync, rmSync } = await import("node:fs");
+    for (const outcome of ["OK", "ERR 11: x"]) {
+      let owner = "";
+      vi.mocked(nativeExcel!.excelWorkbookSaveAs!).mockImplementationOnce((_s: unknown, path: unknown) => {
+        writeFileSync(path as string, "");
+        owner = join(dirname(path as string), "~$" + basename(path as string));
+        writeFileSync(owner, "");
+        return undefined as never;
+      });
+      vi.mocked(nativeExcel!.excelMacroRun!).mockImplementation(() => outcome);
+      await run();
+      expect(existsSync(owner), outcome).toBe(true);
+      rmSync(owner);
+    }
   });
 });

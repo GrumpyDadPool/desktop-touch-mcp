@@ -265,8 +265,8 @@ pub fn excel_set_display_alerts(session_id: u32, enabled: bool) -> Result<()> {
 // ─── Workbook lifecycle ──────────────────────────────────────────────
 
 /// Add a new blank workbook on the active session. Equivalent to
-/// `Application.Workbooks.Add()`. The new workbook becomes
-/// `ActiveWorkbook` immediately.
+/// `Application.Workbooks.Add()`. The session keeps it: the module add,
+/// SaveAs and close act on it, not on `ActiveWorkbook` (internal #345).
 #[napi]
 pub fn excel_workbook_add_new(session_id: u32) -> Result<()> {
     napi_safe_call("excel_workbook_add_new", || {
@@ -275,7 +275,7 @@ pub fn excel_workbook_add_new(session_id: u32) -> Result<()> {
     })
 }
 
-/// Save the active workbook to a file path using the given XlFileFormat
+/// Save the workbook `excel_workbook_add_new` added to a file path using the given XlFileFormat
 /// numeric value. The only format supported in v1 is
 /// `OpenXmlWorkbookMacroEnabled = 52` (`.xlsm`); passing any other
 /// numeric value is accepted by Excel COM but silently drops VBA on
@@ -325,9 +325,11 @@ pub fn excel_workbook_save_as(
     })
 }
 
-/// Close the active workbook. `save_changes` maps directly to the
-/// `SaveChanges` argument of `Workbook.Close`. Does not close the
-/// Excel application — use [`excel_session_close`] for that.
+/// Close the workbook `excel_workbook_add_new` added in this session (not
+/// the active one, internal #345). `save_changes` maps directly to the
+/// `SaveChanges` argument of `Workbook.Close`. Throws when the session
+/// added no workbook. Does not close the Excel application — use
+/// [`excel_session_close`] for that.
 #[napi]
 pub fn excel_workbook_close(session_id: u32, save_changes: bool) -> Result<()> {
     napi_safe_call("excel_workbook_close", || {
@@ -338,8 +340,8 @@ pub fn excel_workbook_close(session_id: u32, save_changes: bool) -> Result<()> {
 
 // ─── VBA authoring + execution ───────────────────────────────────────
 
-/// Add a VBA module to the active workbook and write source into it.
-/// Internally walks `Application.ActiveWorkbook.VBProject.VBComponents.Add(1)`
+/// Add a VBA module to the workbook `excel_workbook_add_new` added and write source into it.
+/// Internally walks `<that workbook>.VBProject.VBComponents.Add(1)`
 /// (`vbext_ct_StdModule`) → `<NewComponent>.CodeModule.AddFromString(code)`.
 ///
 /// Requires `AccessVBOM = 1` (HKCU or HKLM). Otherwise the VBProject
@@ -357,7 +359,13 @@ pub fn excel_vba_module_add(
     })
 }
 
-/// Run a previously-added macro by name. Calls `Application.Run(macro_name)`.
+/// Run a previously-added macro by name. Calls `Application.Run(macro_name)`
+/// and returns what it returned when that is a string (`None` otherwise).
+///
+/// With `timeout_ms`, a watchdog ends this session's Excel process when Run
+/// has not returned by then, and the call fails with
+/// `VbaMacroExecutionFailed` saying so (internal #350): a VBA dialog,
+/// `End`, or an endless loop otherwise blocks it for ever.
 ///
 /// **Trust Center note (ADR-015 §3.6)**: macros on an in-memory unsaved
 /// workbook cannot be run regardless of `VBAWarnings` — Excel returns
@@ -366,18 +374,19 @@ pub fn excel_vba_module_add(
 /// before invoking `macro_run`.
 ///
 /// **TODO (Phase 4 reconsideration)**: this function is synchronous —
-/// the libuv main thread blocks for the full macro duration. User-
-/// authored VBA macros can run arbitrarily long; a long macro freezes
-/// the Node event loop including MCP stdin reads. If Phase 4 caller
-/// patterns expose this hazard, migrate to `AsyncTask` (matches the
-/// UIA-side pattern in `lib.rs`). The migration is non-breaking
-/// because the napi return type changes from `Result<()>` to
-/// `Promise<void>` which the TS layer already awaits anyway.
+/// the libuv main thread blocks for the full macro duration (up to the
+/// timeout). User-authored VBA macros can run arbitrarily long; a long
+/// macro freezes the Node event loop including MCP stdin reads. If Phase 4
+/// caller patterns expose this hazard, migrate to `AsyncTask` (matches the
+/// UIA-side pattern in `lib.rs`). The return type would change from
+/// `Result<Option<String>>` to `Promise<string | null>`: keep the string,
+/// which run_vba reads as the guard's answer.
 #[napi]
-pub fn excel_macro_run(session_id: u32, macro_name: String) -> Result<()> {
+pub fn excel_macro_run(session_id: u32, macro_name: String, timeout_ms: Option<u32>) -> Result<Option<String>> {
     napi_safe_call("excel_macro_run", || {
         let session = get_session(session_id)?;
-        map_bridge(excel::macro_run(&session, macro_name))
+        let timeout = timeout_ms.map(|ms| std::time::Duration::from_millis(ms as u64));
+        map_bridge(excel::macro_run(&session, macro_name, timeout))
     })
 }
 

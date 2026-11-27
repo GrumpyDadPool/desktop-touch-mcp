@@ -27,7 +27,7 @@
  * Phase 4 changes are described in `docs/adr-018-phase-4-subplan.md`.
  */
 
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 // Mock the native loader before importing the SUT. The dispatcher reads the
 // Tier 1 native call via the tolerant `native-engine.ts` loader (NOT a direct
@@ -45,12 +45,16 @@ const uiaReadScrollPercentAtHwndMock = vi.fn<
   [{ hwnd: string; axis: "vertical" | "horizontal" }],
   Promise<number | null>
 >(async () => null);
+// internal #409 — the windows inside a Chromium frame's contents area. Default: none read (null), as before.
+const uiaPageWindowsInContentsMock = vi.fn<[string], Promise<string[] | null>>(async () => null);
 const nativeUiaMock: {
   uiaScrollByWheelAtHwnd?: unknown;
   uiaReadScrollPercentAtHwnd?: unknown;
+  uiaPageWindowsInContents?: unknown;
 } = {
   uiaScrollByWheelAtHwnd: uiaScrollByWheelAtHwndMock,
   uiaReadScrollPercentAtHwnd: uiaReadScrollPercentAtHwndMock,
+  uiaPageWindowsInContents: uiaPageWindowsInContentsMock,
 };
 const win32PostMessageMock = vi.fn<[bigint, number, bigint, bigint], boolean>();
 const win32GetScrollInfoMock = vi.fn<
@@ -145,22 +149,38 @@ const getWindowRectByHwndMock = vi.fn<
 // the ADR-035 Phase 1 dispatch-sink observer, which runs on every tier dispatch.
 // Stubbed to fixed values — the observer is write-only, so nothing below
 // depends on what they return.
+const getWindowTitleWMock = vi.fn((..._a: unknown[]) => "");
+// internal #319 item 2 — the wheel's CDP promotion checks the hwnd is the CDP browser's.
+const getWindowProcessIdMock = vi.fn((_h: bigint) => 4242);
 vi.mock("../../src/engine/win32.js", () => ({
   enumWindowsInZOrder: enumWindowsInZOrderMock,
   getWindowRectByHwnd: getWindowRectByHwndMock,
+  getWindowProcessId: getWindowProcessIdMock,
   getForegroundHwnd: () => null,
-  getWindowTitleW: () => "",
+  getWindowTitleW: (...a: unknown[]) => getWindowTitleWMock(...(a as [])),
   getWindowIdentity: () => ({ pid: 0, processName: "", processStartTimeMs: 0 }),
 }));
 
 // Phase 3 Tier 2 CDP — mock the cdp-bridge surface used by the dispatcher.
 const listTabsLightMock = vi.fn();
 const dispatchWheelInTabMock = vi.fn();
+const dispatchPointerAwayInTabMock = vi.fn(async (..._a: unknown[]) => {});
 const readScrollPositionInTabMock = vi.fn();
+const getBrowserProcessIdMock = vi.fn(async (_port?: number) => 4242);
+const evaluateInTabMock = vi.fn();
+// internal #403 — the hit-path observer. Default: it cannot be armed (null), so the document decides, as before.
+type Verdict = { seen: boolean; defaultPrevented: boolean; moved?: string; under?: "room" | "end"; underLabel?: string };
+const observerRelease = vi.fn(async () => {});
+const observerVerdict = vi.fn(async (..._a: unknown[]) => null as Verdict | null);
+const armWheelObserverMock = vi.fn(async (..._a: unknown[]) => null as null | { verdict: typeof observerVerdict; release: typeof observerRelease });
 vi.mock("../../src/engine/cdp-bridge.js", () => ({
+  armWheelObserver: (...a: unknown[]) => armWheelObserverMock(...a),
+  evaluateInTab: (...a: unknown[]) => evaluateInTabMock(...a),
   listTabsLight: listTabsLightMock,
   dispatchWheelInTab: dispatchWheelInTabMock,
+  dispatchPointerAwayInTab: (...a: unknown[]) => dispatchPointerAwayInTabMock(...a),
   readScrollPositionInTab: readScrollPositionInTabMock,
+  getBrowserProcessId: getBrowserProcessIdMock,
 }));
 
 // Mock CDP port lookup — keeps `resolveCdpDestinationForHwnd` deterministic.
@@ -185,10 +205,72 @@ vi.mock("../../src/utils/desktop-config.js", () => ({
 const {
   resolveInputDestination,
   resolveCdpDestinationForHwnd,
+  _resetBrowserPidCacheForTest,
   dispatchScrollWheel,
   assertTier4Reachable,
   postWheelToHwnd,
+  wheelPointDeps,
+  wheelRetryDeps,
+  tabOfFrameDeps,
 } = await import("../../src/tools/_input-pipeline.js");
+
+// The real visibility read, kept before `frameShows` replaces it (agy on #971: it had no test of its own).
+const realTabVisibility = tabOfFrameDeps.visibility;
+describe("ADR-040 PR ③ — tabOfFrameDeps.visibility: a tab's visibilityState, or undefined when it gives no answer", () => {
+  afterEach(() => { vi.useRealTimers(); evaluateInTabMock.mockReset(); });
+  it("asks the tab on the configured port and gives its answer", async () => {
+    getCdpPortMock.mockReturnValue(9333);
+    evaluateInTabMock.mockResolvedValue("visible");
+    expect(await realTabVisibility("T1")).toBe("visible");
+    expect(evaluateInTabMock).toHaveBeenCalledWith("document.visibilityState", "T1", 9333);
+    getCdpPortMock.mockReturnValue(9222);
+  });
+  it("the evaluate throws: undefined", async () => {
+    evaluateInTabMock.mockRejectedValue(new Error("Tab not found"));
+    expect(await realTabVisibility("T2")).toBeUndefined();
+  });
+  it("no answer within 500 ms: undefined, not 'hidden'", async () => {
+    vi.useFakeTimers();
+    evaluateInTabMock.mockReturnValue(new Promise(() => {}));
+    const p = realTabVisibility("T3");
+    await vi.advanceTimersByTimeAsync(499);
+    let settled = false;
+    void p.then(() => { settled = true; });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(2);
+    expect(await p).toBeUndefined();
+  });
+});
+
+// ADR-040 PR ③ — the CDP road takes the tab the frame shows. These cells stub what `tabOfFrame` reads: the
+// frame has its page surface, every page tab is in one window at the frame's rect, its title shows
+// `shownTab`'s title, and `shownTab` is the one visible. `a-cdp-wheel-goes-to-the-tab-the-frame-shows.test.ts` covers the rule itself.
+let shownTab = "TAB-A";
+let shownTitle = "";
+const TAB_TITLES: Record<string, string> = { "TAB-A": "A", PAGE: "Google", "TAB-BBB": "Bing", "TAB-X": "X", "TAB-Y": "X", FRONT: "Front" };
+const FRAME_RECT = { x: 100, y: 100, width: 1200, height: 800 };
+const tabOfFrameVisibility = vi.fn(async (id: string) => (id === shownTab ? "visible" : "hidden"));
+function frameShows(id: string, surface: "surface" | "covered" = "surface", frameTitle?: string): void {
+  shownTab = id;
+  shownTitle = frameTitle ?? `${TAB_TITLES[id] ?? id} - Google Chrome`;
+  tabOfFrameVisibility.mockClear();
+  Object.assign(tabOfFrameDeps, {
+    surface: {
+      isIconic: () => false,
+      isCloaked: () => false,
+      descendants: () => [surface === "surface"
+        ? { hwnd: 0x9001n, className: "Chrome_RenderWidgetHostHWND", visible: true, rect: { x: 110, y: 180, width: 1180, height: 710 } }
+        : { hwnd: 0x9002n, className: "Intermediate D3D Window", visible: true, rect: { x: 0, y: 0, width: 10, height: 10 } }],
+    },
+    frameRect: () => FRAME_RECT,
+    frameScale: () => 1,
+    frameTitle: () => shownTitle,
+    windowsOf: async (ids: readonly string[]) =>
+      new Map(ids.map((t) => [t, { windowId: 1, bounds: { left: 100, top: 100, width: 1200, height: 800 } }])),
+    visibility: tabOfFrameVisibility,
+  });
+}
 
 describe("ADR-018 §2.3 — resolveInputDestination (single SSOT via resolveWindowTarget)", () => {
   beforeEach(() => {
@@ -531,6 +613,66 @@ describe("ADR-018 Phase 3 — resolveCdpDestinationForHwnd (top-level class gate
   beforeEach(() => {
     listTabsLightMock.mockReset();
     getCdpPortMock.mockReturnValue(9222);
+    getWindowProcessIdMock.mockReset().mockReturnValue(4242);
+    getBrowserProcessIdMock.mockReset().mockResolvedValue(4242);
+    _resetBrowserPidCacheForTest();
+    frameShows("TAB-A");
+  });
+
+  it("asks the configured port for the browser's process, and reads it once per port (gate 2 on #966)", async () => {
+    getCdpPortMock.mockReturnValue(9333);
+    listTabsLightMock.mockResolvedValue([{ id: "TAB-A", title: "A", url: "https://a.com/", type: "page" }]);
+    expect(await resolveCdpDestinationForHwnd(0x780n, "Chrome_WidgetWin_1")).toEqual({ kind: "cdp", tabId: "TAB-A", frame: 0x780n });
+    expect(await resolveCdpDestinationForHwnd(0x780n, "Chrome_WidgetWin_1")).toEqual({ kind: "cdp", tabId: "TAB-A", frame: 0x780n });
+    expect(getBrowserProcessIdMock).toHaveBeenCalledTimes(1);
+    expect(getBrowserProcessIdMock).toHaveBeenCalledWith(9333);
+  });
+
+  it("reads the browser's process again when a window's process differs from the cached one", async () => {
+    listTabsLightMock.mockResolvedValue([{ id: "TAB-A", title: "A", url: "https://a.com/", type: "page" }]);
+    await resolveCdpDestinationForHwnd(0x781n, "Chrome_WidgetWin_1"); // caches 4242
+    getBrowserProcessIdMock.mockResolvedValue(5555); // the browser restarted
+    getWindowProcessIdMock.mockReturnValue(5555);
+    expect(await resolveCdpDestinationForHwnd(0x782n, "Chrome_WidgetWin_1")).toEqual({ kind: "cdp", tabId: "TAB-A", frame: 0x782n });
+    expect(getBrowserProcessIdMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("a window whose process cannot be read (0): promoted as before (gate 2 on #966)", async () => {
+    listTabsLightMock.mockResolvedValue([{ id: "TAB-A", title: "A", url: "https://a.com/", type: "page" }]);
+    getWindowProcessIdMock.mockReturnValue(0);
+    expect(await resolveCdpDestinationForHwnd(0x783n, "Chrome_WidgetWin_1")).toEqual({ kind: "cdp", tabId: "TAB-A", frame: 0x783n });
+  });
+
+  it("another browser's window (its process is not the CDP browser's): null, the wheel goes by the window (internal #319)", async () => {
+    listTabsLightMock.mockResolvedValue([{ id: "EDGE-TAB", title: "Edge", url: "https://e.com/", type: "page" }]);
+    getWindowProcessIdMock.mockReturnValue(9999); // a Chrome window while CDP is Edge's
+    expect(await resolveCdpDestinationForHwnd(0x777n, "Chrome_WidgetWin_1")).toBeNull();
+  });
+
+  it("the browser's process cannot be read: promoted as before (internal #319)", async () => {
+    listTabsLightMock.mockResolvedValue([{ id: "TAB-A", title: "A", url: "https://a.com/", type: "page" }]);
+    getBrowserProcessIdMock.mockRejectedValue(new Error("SystemInfo not supported"));
+    getWindowProcessIdMock.mockReturnValue(9999);
+    expect(await resolveCdpDestinationForHwnd(0x778n, "Chrome_WidgetWin_1")).toEqual({ kind: "cdp", tabId: "TAB-A", frame: 0x778n });
+  });
+
+  it("a browser window showing a page titled 'DevTools …' is still promoted (agy on #968)", async () => {
+    listTabsLightMock.mockResolvedValue([{ id: "PAGE", title: "DevTools - Chrome for Developers", url: "https://example.com/", type: "page" }]);
+    frameShows("PAGE", "surface", "DevTools - Chrome for Developers - Google Chrome");
+    getWindowTitleWMock.mockReturnValueOnce("DevTools - Chrome for Developers - Google Chrome");
+    expect(await resolveCdpDestinationForHwnd(0x791n, "Chrome_WidgetWin_1")).toEqual({ kind: "cdp", tabId: "PAGE", frame: 0x791n });
+    frameShows("PAGE", "surface", "DevTools - Chrome for Developers - Personal - Microsoft\u200b Edge");
+    getWindowTitleWMock.mockReturnValueOnce("DevTools - Chrome for Developers - Personal - Microsoft\u200b Edge");
+    expect(await resolveCdpDestinationForHwnd(0x792n, "Chrome_WidgetWin_1")).toEqual({ kind: "cdp", tabId: "PAGE", frame: 0x792n });
+  });
+
+  it("an undocked DevTools window is not promoted to the page it inspects (gate 2 on #968)", async () => {
+    listTabsLightMock.mockResolvedValue([
+      { id: "DT", title: "DevTools", url: "devtools://devtools/bundled/devtools_app.html", type: "page" },
+      { id: "PAGE", title: "Page", url: "https://example.com/", type: "page" },
+    ]);
+    getWindowTitleWMock.mockReturnValueOnce("DevTools - example.com/");
+    expect(await resolveCdpDestinationForHwnd(0x790n, "Chrome_WidgetWin_1")).toBeNull();
   });
 
   it("non-Chromium className ('Notepad'): null (gate misses, listTabsLight NOT called — zero CDP latency for native windows)", async () => {
@@ -539,13 +681,40 @@ describe("ADR-018 Phase 3 — resolveCdpDestinationForHwnd (top-level class gate
     expect(listTabsLightMock).not.toHaveBeenCalled();
   });
 
-  it("Chromium top-level class + listTabsLight returns tabs: {kind:'cdp', tabId}", async () => {
+  it("Chromium top-level class + listTabsLight returns tabs: the tab the frame shows, not the first listed (ADR-040 PR ③)", async () => {
     listTabsLightMock.mockResolvedValue([
-      { id: "TAB-AAA", title: "Google", url: "https://google.com/" },
-      { id: "TAB-BBB", title: "Bing", url: "https://bing.com/" },
+      { id: "TAB-AAA", title: "Google", url: "https://google.com/", type: "page" },
+      { id: "TAB-BBB", title: "Bing", url: "https://bing.com/", type: "page" },
     ]);
+    frameShows("TAB-BBB");
     const dest = await resolveCdpDestinationForHwnd(0x222n, "Chrome_WidgetWin_1");
-    expect(dest).toEqual({ kind: "cdp", tabId: "TAB-AAA" });
+    expect(dest).toEqual({ kind: "cdp", tabId: "TAB-BBB", frame: 0x222n });
+  });
+
+  it("a covered frame (no page surface): null, the wheel takes the window road (ADR-040 PR ③, #965 W2/W4)", async () => {
+    listTabsLightMock.mockResolvedValue([{ id: "TAB-A", title: "A", url: "https://a.com/", type: "page" }]);
+    frameShows("TAB-A", "covered");
+    expect(await resolveCdpDestinationForHwnd(0x223n, "Chrome_WidgetWin_1")).toBeNull();
+    expect(tabOfFrameVisibility).not.toHaveBeenCalledWith("TAB-A");
+  });
+
+  it("a frame whose shown tab cannot be named (no tab answers visible): null", async () => {
+    listTabsLightMock.mockResolvedValue([{ id: "TAB-A", title: "A", url: "https://a.com/", type: "page" }]);
+    frameShows("NONE");
+    expect(await resolveCdpDestinationForHwnd(0x224n, "Chrome_WidgetWin_1")).toBeNull();
+  });
+
+  it("Chromium top-level class: a sign-in dialog listed first is not the tab, even when it answers visible (internal #308)", async () => {
+    listTabsLightMock.mockResolvedValue([
+      { id: "SW", title: "", url: "https://google.com/sw.js", type: "service_worker" },
+      { id: "DLG", title: "Sync", url: "edge://sync-confirmation-dialog/", type: "page" },
+      { id: "PAGE", title: "Google", url: "https://google.com/", type: "page" },
+    ]);
+    frameShows("PAGE");
+    tabOfFrameVisibility.mockImplementation(async (id: string) => (id === "PAGE" || id === "DLG" ? "visible" : "hidden"));
+    const dest = await resolveCdpDestinationForHwnd(0x225n, "Chrome_WidgetWin_1");
+    tabOfFrameVisibility.mockImplementation(async (id: string) => (id === shownTab ? "visible" : "hidden"));
+    expect(dest).toEqual({ kind: "cdp", tabId: "PAGE", frame: 0x225n });
   });
 
   it("Chromium top-level class + listTabsLight rejects (CDP unreachable): null (graceful fallback to Tier 1)", async () => {
@@ -578,6 +747,9 @@ describe("ADR-018 Phase 3 — resolveCdpDestinationForHwnd (top-level class gate
 
 describe("ADR-018 Phase 3 — resolveInputDestination CDP promotion integration", () => {
   beforeEach(() => {
+    getWindowProcessIdMock.mockReset().mockReturnValue(4242);
+    getBrowserProcessIdMock.mockReset().mockResolvedValue(4242);
+    _resetBrowserPidCacheForTest();
     resolveWindowTargetMock.mockReset();
     findPlainTopLevelWindowByTitleMock.mockReset();
     findPlainTopLevelWindowByTitleMock.mockReturnValue(null);
@@ -587,6 +759,7 @@ describe("ADR-018 Phase 3 — resolveInputDestination CDP promotion integration"
     enumWindowsInZOrderMock.mockReturnValue([]);
     listTabsLightMock.mockReset();
     getCdpPortMock.mockReturnValue(9222);
+    frameShows("TAB-X");
   });
 
   it("resolveWindowTarget succeeds + Chromium HWND + CDP reachable: promotes to {kind:'cdp'} (G3 path)", async () => {
@@ -599,10 +772,10 @@ describe("ADR-018 Phase 3 — resolveInputDestination CDP promotion integration"
       className: "Chrome_WidgetWin_1",
     });
     listTabsLightMock.mockResolvedValue([
-      { id: "TAB-X", title: "X", url: "https://x.com/" },
+      { id: "TAB-X", title: "X", url: "https://x.com/", type: "page" },
     ]);
     const dest = await resolveInputDestination({ windowTitle: "Chrome" });
-    expect(dest).toEqual({ kind: "cdp", tabId: "TAB-X" });
+    expect(dest).toEqual({ kind: "cdp", tabId: "TAB-X", frame: 0xAAAn });
   });
 
   it("Case 3 recovery for Chromium HWND also promotes to {kind:'cdp'} (plain windowTitle on Chrome)", async () => {
@@ -611,10 +784,32 @@ describe("ADR-018 Phase 3 — resolveInputDestination CDP promotion integration"
       hwnd: 0xBBBn, title: "Google Chrome", className: "Chrome_WidgetWin_1", ownerHwnd: null, isMinimized: false,
     }]);
     listTabsLightMock.mockResolvedValue([
-      { id: "TAB-Y", title: "X", url: "https://x.com/" },
+      { id: "TAB-Y", title: "X", url: "https://x.com/", type: "page" },
     ]);
+    frameShows("TAB-Y");
     const dest = await resolveInputDestination({ windowTitle: "Chrome" });
-    expect(dest).toEqual({ kind: "cdp", tabId: "TAB-Y" });
+    expect(dest).toEqual({ kind: "cdp", tabId: "TAB-Y", frame: 0xBBBn });
+  });
+
+  it("a covered Chromium window: {kind:'hwnd'}, not the CDP browser's front tab (ADR-040 PR ③, #965 W2/W4)", async () => {
+    resolveWindowTargetMock.mockResolvedValue({ title: "Back - Chrome", hwnd: 0xEEEn, warnings: [], className: "Chrome_WidgetWin_1" });
+    listTabsLightMock.mockResolvedValue([
+      { id: "FRONT", title: "Front", url: "https://front.example/", type: "page" },
+      { id: "BACK", title: "Back", url: "https://back.example/", type: "page" },
+    ]);
+    frameShows("FRONT", "covered");
+    expect(await resolveInputDestination({ hwnd: "0xEEE" })).toEqual({ kind: "hwnd", hwnd: 0xEEEn });
+  });
+
+  it("Case 3 recovery on another browser's window: {kind:'hwnd'}, not the CDP browser's page (internal #319)", async () => {
+    resolveWindowTargetMock.mockResolvedValue(null);
+    findPlainTopLevelWindowsByTitleMock.mockReturnValue([{
+      hwnd: 0xDDDn, title: "Google Chrome", className: "Chrome_WidgetWin_1", ownerHwnd: null, isMinimized: false,
+    }]);
+    listTabsLightMock.mockResolvedValue([{ id: "EDGE", title: "E", url: "https://e.com/", type: "page" }]);
+    getWindowProcessIdMock.mockReturnValue(9999);
+    const dest = await resolveInputDestination({ windowTitle: "Chrome" });
+    expect(dest).toEqual({ kind: "hwnd", hwnd: 0xDDDn });
   });
 
   it("Chromium HWND + CDP unreachable: falls back to {kind:'hwnd'} (Tier 1 UIA path remains available)", async () => {
@@ -667,13 +862,13 @@ describe("ADR-018 Phase 3 — dispatchScrollWheel (Tier 2 CDP path)", () => {
     );
   });
 
-  it("vertical down: pre/post scrollTop unchanged → null (caller emits target_unreachable)", async () => {
+  it("vertical down: pre/post scrollTop unchanged → sent, not moved (caller emits target_unreachable); null is kept for not sent (internal #403)", async () => {
     readScrollPositionInTabMock
       .mockResolvedValueOnce(snap(200, 0))
       .mockResolvedValueOnce(snap(200, 0));
     dispatchWheelInTabMock.mockResolvedValue(undefined);
     const result = await dispatchScrollWheel(cdpDest, { direction: "down", notch: 1 });
-    expect(result).toBeNull();
+    expect(result).toEqual({ scrolled: false, channel: "cdp", reason: "target_unreachable", sentNotMoved: "document_still" });
   });
 
   it("pre-snapshot returns null (no CDP session): null (no wheel dispatched)", async () => {
@@ -690,13 +885,162 @@ describe("ADR-018 Phase 3 — dispatchScrollWheel (Tier 2 CDP path)", () => {
     expect(result).toBeNull();
   });
 
-  it("post-snapshot returns null after dispatch: null", async () => {
+  it("post-snapshot returns null after dispatch: sent, not seen moving (not delivered)", async () => {
     readScrollPositionInTabMock
       .mockResolvedValueOnce(snap(0, 0))
       .mockResolvedValueOnce(null);
     dispatchWheelInTabMock.mockResolvedValue(undefined);
     const result = await dispatchScrollWheel(cdpDest, { direction: "down", notch: 1 });
-    expect(result).toBeNull();
+    expect(result).toEqual({ scrolled: false, channel: "cdp", reason: "target_unreachable", sentNotMoved: "document_still" });
+  });
+
+  describe("judged by the path the browser hit (internal #403)", () => {
+    const armed = (v: Verdict | null) => {
+      observerVerdict.mockReset();
+      observerVerdict.mockResolvedValue(v);
+      observerRelease.mockClear();
+      armWheelObserverMock.mockResolvedValueOnce({ verdict: observerVerdict, release: observerRelease });
+    };
+    const send = async (direction: "up" | "down" | "left" | "right" = "down", post = snap(0, 0)) => {
+      readScrollPositionInTabMock.mockResolvedValueOnce(snap(0, 0)).mockResolvedValueOnce(post);
+      dispatchWheelInTabMock.mockResolvedValue(undefined);
+      return dispatchScrollWheel(cdpDest, { direction, notch: 1 });
+    };
+    afterEach(() => { armWheelObserverMock.mockReset(); armWheelObserverMock.mockResolvedValue(null); });
+
+    it("an element on the path moved the way the wheel turns → delivered, though the document stayed put (Gmail, Slack, Notion)", async () => {
+      armed({ seen: true, defaultPrevented: false, moved: "div#list" });
+      expect(await send()).toEqual({ scrolled: true, channel: "cdp", reason: "delivered_via_cdp" });
+      expect(armWheelObserverMock).toHaveBeenCalledWith(true, "TAB-X", 9222);
+      expect(observerVerdict).toHaveBeenCalledWith(1, 250, 300, 300);
+      expect(observerRelease).toHaveBeenCalledTimes(1);
+    });
+
+    it("the observer is armed on the wheel's axis, and asked with its sign (up: -1; sideways: horizontal)", async () => {
+      armed({ seen: true, defaultPrevented: false, moved: "document" });
+      await send("up");
+      expect(observerVerdict).toHaveBeenCalledWith(-1, 250, 300, 300);
+      armed({ seen: true, defaultPrevented: false, moved: "document" });
+      await send("left");
+      expect(armWheelObserverMock).toHaveBeenLastCalledWith(false, "TAB-X", 9222);
+      expect(observerVerdict).toHaveBeenCalledWith(-1, 250, 300, 300);
+    });
+
+    it("the page's handler took the wheel and nothing moved → unverifiable (page_handled_wheel)", async () => {
+      armed({ seen: true, defaultPrevented: true });
+      expect(await send()).toEqual({ scrolled: false, channel: "cdp", reason: "page_handled_wheel" });
+    });
+
+    it("the scroller nearest the point could move that way and did not → sent, not moved (room_not_moved)", async () => {
+      armed({ seen: true, defaultPrevented: false, under: "room" });
+      expect(await send()).toEqual({ scrolled: false, channel: "cdp", reason: "target_unreachable", sentNotMoved: "room_not_moved" });
+    });
+
+    describe("sideways, room and nothing moved: the pointer leaves the page and the wheel goes once more (internal #431)", () => {
+      // Two observers, one per wheel: the first answers room, the second what the second wheel did.
+      const twice = (first: Verdict, second: Verdict) => {
+        const v1 = vi.fn(async () => first), v2 = vi.fn(async () => second);
+        const r1 = vi.fn(async () => {}), r2 = vi.fn(async () => {});
+        armWheelObserverMock.mockResolvedValueOnce({ verdict: v1, release: r1 }).mockResolvedValueOnce({ verdict: v2, release: r2 });
+        return { r1, r2 };
+      };
+      const realPlatform = wheelRetryDeps.platform;
+      beforeEach(() => { dispatchPointerAwayInTabMock.mockReset(); dispatchPointerAwayInTabMock.mockResolvedValue(undefined); dispatchWheelInTabMock.mockClear(); wheelRetryDeps.platform = () => "win32"; });
+      afterEach(() => { wheelRetryDeps.platform = realPlatform; });
+
+      it("not on Windows (where the gesture was measured), no retry: room stays room", async () => {
+        wheelRetryDeps.platform = () => "darwin";
+        armed({ seen: true, defaultPrevented: false, under: "room" });
+        expect(await send("left")).toEqual({ scrolled: false, channel: "cdp", reason: "target_unreachable", sentNotMoved: "room_not_moved" });
+        expect(dispatchPointerAwayInTabMock).not.toHaveBeenCalled();
+        expect(dispatchWheelInTabMock).toHaveBeenCalledTimes(1);
+      });
+
+      it("the pointer cannot be moved: no second wheel, the first verdict stands (not null)", async () => {
+        twice({ seen: true, defaultPrevented: false, under: "room" }, { seen: true, defaultPrevented: false, moved: "div#W" });
+        dispatchPointerAwayInTabMock.mockRejectedValueOnce(new Error("socket closed"));
+        expect(await send("left")).toEqual({ scrolled: false, channel: "cdp", reason: "target_unreachable", sentNotMoved: "room_not_moved" });
+        expect(dispatchWheelInTabMock).toHaveBeenCalledTimes(1);
+      });
+
+      it("the second wheel went out and cannot be judged: the document decides (moved → delivered; still → document_still)", async () => {
+        const unarmed = () => {
+          armWheelObserverMock.mockReset();
+          armWheelObserverMock.mockResolvedValueOnce({ verdict: vi.fn(async () => ({ seen: true, defaultPrevented: false, under: "room" as const })), release: vi.fn(async () => {}) })
+            .mockResolvedValueOnce(null);
+        };
+        unarmed();
+        expect(await send("left", snap(0, -120))).toEqual({ scrolled: true, channel: "cdp", reason: "delivered_via_cdp" });
+        unarmed();
+        expect(await send("left")).toEqual({ scrolled: false, channel: "cdp", reason: "target_unreachable", sentNotMoved: "document_still" });
+        // The second wheel throws after it may have gone out: judged the same way.
+        twice({ seen: true, defaultPrevented: false, under: "room" }, { seen: true, defaultPrevented: false, moved: "div#W" });
+        dispatchWheelInTabMock.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("no reply"));
+        expect(await send("left", snap(0, -120))).toEqual({ scrolled: true, channel: "cdp", reason: "delivered_via_cdp" });
+      });
+
+      it("moved the second time → delivered; both observers released, the pointer moved away once, between the wheels", async () => {
+        const { r1, r2 } = twice({ seen: true, defaultPrevented: false, under: "room" }, { seen: true, defaultPrevented: false, moved: "div#W" });
+        expect(await send("left")).toEqual({ scrolled: true, channel: "cdp", reason: "delivered_via_cdp" });
+        expect(dispatchPointerAwayInTabMock).toHaveBeenCalledTimes(1);
+        expect(dispatchPointerAwayInTabMock).toHaveBeenCalledWith("TAB-X", 9222);
+        expect(dispatchWheelInTabMock).toHaveBeenCalledTimes(2);
+        expect(dispatchPointerAwayInTabMock.mock.invocationCallOrder[0]).toBeGreaterThan(dispatchWheelInTabMock.mock.invocationCallOrder[0]!);
+        expect(dispatchPointerAwayInTabMock.mock.invocationCallOrder[0]).toBeLessThan(dispatchWheelInTabMock.mock.invocationCallOrder[1]!);
+        expect(r1).toHaveBeenCalledTimes(1);
+        expect(r2).toHaveBeenCalledTimes(1);
+      });
+
+      it("room again the second time → sent, not moved; not a third time", async () => {
+        twice({ seen: true, defaultPrevented: false, under: "room" }, { seen: true, defaultPrevented: false, under: "room" });
+        expect(await send("right")).toEqual({ scrolled: false, channel: "cdp", reason: "target_unreachable", sentNotMoved: "room_not_moved" });
+        expect(dispatchWheelInTabMock).toHaveBeenCalledTimes(2);
+        expect(dispatchPointerAwayInTabMock).toHaveBeenCalledTimes(1);
+      });
+
+      it("up and down, or a sideways wheel that moved, never move the pointer", async () => {
+        armed({ seen: true, defaultPrevented: false, under: "room" });
+        await send("down");
+        armed({ seen: true, defaultPrevented: false, moved: "div#W" });
+        await send("left");
+        armed({ seen: true, defaultPrevented: false, under: "end" });
+        await send("left");
+        expect(dispatchPointerAwayInTabMock).not.toHaveBeenCalled();
+        expect(dispatchWheelInTabMock).toHaveBeenCalledTimes(3);
+      });
+    });
+
+    it("the scroller nearest the point stands at its end that way → delivered at the end (already-at-boundary is success)", async () => {
+      armed({ seen: true, defaultPrevented: false, under: "end" });
+      expect(await send()).toEqual({ scrolled: true, channel: "cdp", reason: "delivered_via_cdp", atEnd: true });
+    });
+
+    it("nothing on the path scrolls on that axis (a closed component, a transform-moved page) → unverifiable (hit_path_unobservable)", async () => {
+      armed({ seen: true, defaultPrevented: false });
+      expect(await send()).toEqual({ scrolled: false, channel: "cdp", reason: "hit_path_unobservable" });
+    });
+
+    it("the main frame never saw the wheel (a frame of another site took it): the document decides; still → unverifiable, moved → delivered", async () => {
+      armed({ seen: false, defaultPrevented: false });
+      expect(await send()).toEqual({ scrolled: false, channel: "cdp", reason: "hit_path_unobservable" });
+      armed({ seen: false, defaultPrevented: false });
+      expect(await send("down", snap(120, 0))).toEqual({ scrolled: true, channel: "cdp", reason: "delivered_via_cdp" });
+    });
+
+    it("the verdict could not be read: the document decides, as before", async () => {
+      armed(null);
+      expect(await send("down", snap(120, 0))).toEqual({ scrolled: true, channel: "cdp", reason: "delivered_via_cdp" });
+      armed(null);
+      expect(await send()).toEqual({ scrolled: false, channel: "cdp", reason: "target_unreachable", sentNotMoved: "document_still" });
+    });
+
+    it("the observer is released when the wheel throws, and nothing was sent → null", async () => {
+      armed({ seen: true, defaultPrevented: false, moved: "document" });
+      readScrollPositionInTabMock.mockResolvedValueOnce(snap(0, 0));
+      dispatchWheelInTabMock.mockRejectedValueOnce(new Error("socket closed"));
+      expect(await dispatchScrollWheel(cdpDest, { direction: "down", notch: 1 })).toBeNull();
+      expect(observerRelease).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("horizontal right: observes scrollLeft (not scrollTop) and dispatches deltaX positive", async () => {
@@ -715,6 +1059,99 @@ describe("ADR-018 Phase 3 — dispatchScrollWheel (Tier 2 CDP path)", () => {
       expect.any(Number), expect.any(Number),
       "TAB-X", 9222,
     );
+  });
+
+  describe("at the caller's point (internal #403)", () => {
+    // Chromium scrolls the scroller under a CDP wheel's point (dev/403-cdp-wheel-spike M1), so the point
+    // has to be the caller's, mapped from screen px into the viewport's CSS px.
+    const saved = { ...wheelPointDeps };
+    const surfaceAt = (rect: { x: number; y: number; width: number; height: number } | null) => {
+      wheelPointDeps.surface = {
+        isIconic: () => false,
+        isCloaked: () => false,
+        descendants: () => (rect === null ? [] : [{ hwnd: 0x9001n, className: "Chrome_RenderWidgetHostHWND", visible: true, rect }]),
+      };
+    };
+    afterEach(() => { Object.assign(wheelPointDeps, saved); });
+    const page = (inner: { innerWidth?: number; innerHeight?: number; devicePixelRatio?: number; pinchScale?: number }) => ({ ...snap(0, 0), ...inner });
+
+    it("maps screen px into CSS px by the surface's origin and the viewport's scale (150 % monitor)", async () => {
+      // A 1200×800 CSS viewport drawn 1800×1200 physical at (110, 180): a screen point (1010, 780) is CSS (600, 400).
+      surfaceAt({ x: 110, y: 180, width: 1800, height: 1200 });
+      readScrollPositionInTabMock.mockResolvedValueOnce(page({ innerWidth: 1200, innerHeight: 800, devicePixelRatio: 1.5 })).mockResolvedValueOnce(snap(100, 0));
+      dispatchWheelInTabMock.mockResolvedValue(undefined);
+      const r = await dispatchScrollWheel(cdpDest, { direction: "down", notch: 1, at: { screenX: 1010, screenY: 780, frame: 0x500n } });
+      expect(dispatchWheelInTabMock).toHaveBeenCalledWith(0, 120, 600, 400, "TAB-X", 9222);
+      expect(r).toEqual({ scrolled: true, channel: "cdp", reason: "delivered_via_cdp" });
+    });
+
+    it("a zoomed page: the viewport's CSS width carries the zoom (125 % zoom on a 100 % monitor)", async () => {
+      // 1000 physical px wide shows 800 CSS px: screen x 110+500 is CSS 400.
+      surfaceAt({ x: 110, y: 180, width: 1000, height: 600 });
+      readScrollPositionInTabMock.mockResolvedValueOnce(page({ innerWidth: 800, innerHeight: 480, devicePixelRatio: 1.25 })).mockResolvedValueOnce(page({}));
+      dispatchWheelInTabMock.mockResolvedValue(undefined);
+      await dispatchScrollWheel(cdpDest, { direction: "down", notch: 1, at: { screenX: 610, screenY: 480, frame: 0x500n } });
+      expect(dispatchWheelInTabMock).toHaveBeenCalledWith(0, 120, 400, 240, "TAB-X", 9222);
+    });
+
+    it("a point that maps between CSS px is floored, and the edges of the surface are on it (agy on #979)", async () => {
+      // 1.5 scale: screen 110+1 → CSS 0.67 → 0; the last physical px (110+1799) → CSS 1199.33 → 1199.
+      surfaceAt({ x: 110, y: 180, width: 1800, height: 1200 });
+      for (const [sx, sy, cx, cy] of [[111, 181, 0, 0], [110, 180, 0, 0], [1909, 1379, 1199, 799]] as const) {
+        dispatchWheelInTabMock.mockClear();
+        readScrollPositionInTabMock.mockResolvedValueOnce(page({ innerWidth: 1200, innerHeight: 800, devicePixelRatio: 1.5 })).mockResolvedValueOnce(snap(100, 0));
+        dispatchWheelInTabMock.mockResolvedValue(undefined);
+        const r = await dispatchScrollWheel(cdpDest, { direction: "down", notch: 1, at: { screenX: sx, screenY: sy, frame: 0x500n } });
+        expect(dispatchWheelInTabMock).toHaveBeenCalledWith(0, 120, cx, cy, "TAB-X", 9222);
+        expect(r).not.toHaveProperty("pointNotUsed");
+      }
+      // One past the right or bottom edge is off.
+      for (const [sx, sy] of [[1910, 500], [500, 1380], [109, 500], [500, 179]] as const) {
+        readScrollPositionInTabMock.mockResolvedValueOnce(page({ innerWidth: 1200, innerHeight: 800, devicePixelRatio: 1.5 })).mockResolvedValueOnce(snap(100, 0));
+        const r = await dispatchScrollWheel(cdpDest, { direction: "down", notch: 1, at: { screenX: sx, screenY: sy, frame: 0x500n } });
+        expect(r).toHaveProperty("pointNotUsed", "off");
+      }
+    });
+
+    it("the caller's point takes precedence over x/y", async () => {
+      surfaceAt({ x: 0, y: 0, width: 1280, height: 800 });
+      readScrollPositionInTabMock.mockResolvedValueOnce(page({ innerWidth: 1280, innerHeight: 800, devicePixelRatio: 1 })).mockResolvedValueOnce(snap(100, 0));
+      dispatchWheelInTabMock.mockResolvedValue(undefined);
+      await dispatchScrollWheel(cdpDest, { direction: "down", notch: 1, x: 5, y: 5, at: { screenX: 300, screenY: 200, frame: 0x500n } });
+      expect(dispatchWheelInTabMock).toHaveBeenCalledWith(0, 120, 300, 200, "TAB-X", 9222);
+    });
+
+    it("the surface is picked by the viewport's physical size: a side panel's page window is not the page (gate 2 on #979)", async () => {
+      wheelPointDeps.surface = {
+        isIconic: () => false,
+        isCloaked: () => false,
+        descendants: () => [
+          { hwnd: 0x9001n, className: "Chrome_RenderWidgetHostHWND", visible: true, rect: { x: 0, y: 100, width: 300, height: 700 } },
+          { hwnd: 0x9002n, className: "Chrome_RenderWidgetHostHWND", visible: true, rect: { x: 300, y: 100, width: 900, height: 700 } },
+        ],
+      };
+      readScrollPositionInTabMock.mockResolvedValueOnce(page({ innerWidth: 900, innerHeight: 700, devicePixelRatio: 1 })).mockResolvedValueOnce(snap(100, 0));
+      dispatchWheelInTabMock.mockResolvedValue(undefined);
+      await dispatchScrollWheel(cdpDest, { direction: "down", notch: 1, at: { screenX: 400, screenY: 200, frame: 0x500n } });
+      expect(dispatchWheelInTabMock).toHaveBeenCalledWith(0, 120, 100, 100, "TAB-X", 9222);
+    });
+
+    for (const [name, rect, inner, at, why] of [
+      ["the point is off the page (the tab strip above it)", { x: 100, y: 100, width: 1280, height: 800 }, { innerWidth: 1280, innerHeight: 800, devicePixelRatio: 1 }, { screenX: 500, screenY: 50 }, "off"],
+      ["the viewport's size was not read", { x: 0, y: 0, width: 1280, height: 800 }, {}, { screenX: 10, screenY: 10 }, "unreadable"],
+      ["the surface cannot be read", null, { innerWidth: 1280, innerHeight: 800, devicePixelRatio: 1 }, { screenX: 10, screenY: 10 }, "unreadable"],
+      ["the viewport does not fill the surface (device emulation)", { x: 0, y: 0, width: 1280, height: 800 }, { innerWidth: 390, innerHeight: 800, devicePixelRatio: 1 }, { screenX: 10, screenY: 10 }, "unreadable"],
+      ["the page is pinch-zoomed", { x: 0, y: 0, width: 1280, height: 800 }, { innerWidth: 1280, innerHeight: 800, devicePixelRatio: 1, pinchScale: 2 }, { screenX: 10, screenY: 10 }, "unreadable"],
+    ] as const) {
+      it(`${name}: the wheel goes to the centre, as before, and the outcome says why (${why})`, async () => {
+        surfaceAt(rect);
+        readScrollPositionInTabMock.mockResolvedValueOnce(page(inner)).mockResolvedValueOnce(snap(100, 0));
+        dispatchWheelInTabMock.mockResolvedValue(undefined);
+        const r = await dispatchScrollWheel(cdpDest, { direction: "down", notch: 1, at: { ...at, frame: 0x500n } });
+        expect(dispatchWheelInTabMock).toHaveBeenCalledWith(0, 120, 640, 400, "TAB-X", 9222);
+        expect(r).toEqual({ scrolled: true, channel: "cdp", reason: "delivered_via_cdp", pointNotUsed: why });
+      });
+    }
   });
 
   it("vertical up: deltaY negative (UIA-internal sign convention — CDP/CSS positive-down matches)", async () => {
@@ -2034,5 +2471,384 @@ describe("ADR-018 Phase 6 — postWheelToHwnd hit-test retarget (Tauri / Electro
     // Chain-trust still applies to table members with no readable scrollbar.
     expect(result).not.toBeNull();
     expect(result!.reason).toBe("delivered_via_postmessage");
+  });
+});
+
+describe("ADR-040 PR ② (internal #396) — a window-road wheel to a Chromium window points at its visible page", () => {
+  const FRAME = 0x500n;
+  const PAGE = 0x501n;
+  const FRONT_PAGE = 0x601n; // the front window's page window
+  // win2 OQ-40-8: C2 at 500,150; its page window 508,237 784×505.
+  const PAGE_RECT = { x: 508, y: 237, width: 784, height: 505 };
+  const lp = (x: number, y: number) => BigInt((y << 16) | x);
+  const saved = { ...wheelPointDeps };
+  // Visible only where x ≥ `visibleFromX` (the front window covers the left part).
+  const shape = (visibleFromX: number | null, cls = "Chrome_WidgetWin_1") => {
+    wheelPointDeps.rootOf = () => FRAME;
+    wheelPointDeps.classOf = () => cls;
+    wheelPointDeps.surface = {
+      isIconic: () => false,
+      isCloaked: () => false,
+      descendants: () => [{ hwnd: PAGE, className: "Chrome_RenderWidgetHostHWND", visible: true, rect: PAGE_RECT }],
+    };
+    wheelPointDeps.pointAt = (x) => (visibleFromX !== null && x >= visibleFromX ? { child: PAGE, root: FRAME } : { child: FRONT_PAGE, root: 0x600n });
+    wheelPointDeps.rectOf = () => ({ x: 500, y: 150, width: 800, height: 600 });
+  };
+  beforeEach(() => {
+    win32PostMessageMock.mockReset();
+    win32PostMessageMock.mockReturnValue(true);
+    win32GetScrollInfoMock.mockReset();
+    win32GetScrollInfoMock.mockReturnValue(null);
+    win32FindScrollLeafForTopLevelMock.mockReturnValue(null);
+    win32FindWheelLeafByHittestMock.mockReturnValue(null);
+    nativeWin32Mock.win32PostMessage = win32PostMessageMock;
+    nativeWin32Mock.win32GetScrollInfo = win32GetScrollInfoMock;
+    getWindowRectByHwndMock.mockReturnValue({ x: 500, y: 150, width: 800, height: 600 });
+  });
+  afterEach(() => { Object.assign(wheelPointDeps, saved); });
+
+  // internal #409 — Tier 1 searched the whole frame and moved a docked DevTools pane, a side panel or the PDF viewer's
+  // thumbnails instead of the page (win2, dev/409-spike). It is now told the page's windows and the point Tier 3 would
+  // post to, and when it finds no Document of the page there, Tier 3 posts at that same point.
+  describe("Tier 1 is told the page's windows and the point (internal #409)", () => {
+    const hwndDest = { kind: "hwnd" as const, hwnd: FRAME };
+    beforeEach(() => { uiaScrollByWheelAtHwndMock.mockReset(); });
+
+    it("a Chromium page: the page's window and the point Tier 3 would post to", async () => {
+      shape(0);
+      uiaScrollByWheelAtHwndMock.mockResolvedValue({ ok: true, scrolled: true });
+      expect(await dispatchScrollWheel(hwndDest, { direction: "down", notch: 1 })).toEqual({ scrolled: true, channel: "uia", reason: "delivered_via_uia" });
+      // The page's centre: 508 + 784/2, 237 + 505/2 rounded.
+      expect(uiaScrollByWheelAtHwndMock).toHaveBeenCalledWith({ hwnd: FRAME.toString(), wheelDeltaY: 120, wheelDeltaX: 0, pageWindows: [PAGE.toString()], pointX: 900, pointY: 490 });
+    });
+
+    it("its centre covered: the point is the visible one, the same Tier 3 uses", async () => {
+      shape(1100);
+      uiaScrollByWheelAtHwndMock.mockResolvedValue({ ok: false, scrolled: false });
+      await dispatchScrollWheel(hwndDest, { direction: "down", notch: 1 });
+      const p = { x: Math.round(508 + 784 * 0.9), y: Math.round(237 + 505 * 0.02) };
+      expect(uiaScrollByWheelAtHwndMock).toHaveBeenCalledWith(expect.objectContaining({ pageWindows: [PAGE.toString()], pointX: p.x, pointY: p.y }));
+      // No Document of the page there: Tier 3 posts at that same point.
+      expect(win32PostMessageMock).toHaveBeenCalled();
+      for (const c of win32PostMessageMock.mock.calls) expect(c[3]).toBe(lp(p.x, p.y));
+    });
+
+    it("the page's own window named rather than the frame: no page and no point, the search as before", async () => {
+      shape(0);
+      wheelPointDeps.rootOf = () => FRAME;
+      uiaScrollByWheelAtHwndMock.mockResolvedValue({ ok: true, scrolled: true });
+      await dispatchScrollWheel({ kind: "hwnd", hwnd: PAGE }, { direction: "down", notch: 1 });
+      expect(uiaScrollByWheelAtHwndMock).toHaveBeenCalledWith({ hwnd: PAGE.toString(), wheelDeltaY: 120, wheelDeltaX: 0 });
+    });
+
+    it("not a Chromium window: no page and no point, the search as before", async () => {
+      shape(0, "XLMAIN");
+      uiaScrollByWheelAtHwndMock.mockResolvedValue({ ok: true, scrolled: true });
+      await dispatchScrollWheel(hwndDest, { direction: "down", notch: 1 });
+      expect(uiaScrollByWheelAtHwndMock).toHaveBeenCalledWith({ hwnd: FRAME.toString(), wheelDeltaY: 120, wheelDeltaX: 0 });
+    });
+
+    // A side panel's window beside the page's: neither inside the other nor at one rect.
+    const besidePanel = () => {
+      shape(0);
+      wheelPointDeps.surface = {
+        isIconic: () => false,
+        isCloaked: () => false,
+        descendants: () => [
+          { hwnd: PAGE, className: "Chrome_RenderWidgetHostHWND", visible: true, rect: { x: 508, y: 237, width: 400, height: 505 } },
+          { hwnd: 0x502n, className: "Chrome_RenderWidgetHostHWND", visible: true, rect: { x: 920, y: 237, width: 360, height: 505 } },
+        ],
+      };
+    };
+    afterEach(() => { uiaPageWindowsInContentsMock.mockReset(); uiaPageWindowsInContentsMock.mockImplementation(async () => null); });
+
+    it("a Chromium window whose page cannot be placed and whose contents area cannot be read: as before", async () => {
+      besidePanel();
+      uiaScrollByWheelAtHwndMock.mockResolvedValue({ ok: true, scrolled: true });
+      await dispatchScrollWheel(hwndDest, { direction: "down", notch: 1 });
+      expect(uiaPageWindowsInContentsMock).toHaveBeenCalledWith(FRAME.toString());
+      expect(uiaScrollByWheelAtHwndMock).toHaveBeenCalledWith({ hwnd: FRAME.toString(), wheelDeltaY: 120, wheelDeltaX: 0 });
+    });
+
+    it("a side panel beside the page, told apart by the contents area: the page's window and its centre", async () => {
+      besidePanel();
+      uiaPageWindowsInContentsMock.mockResolvedValue([PAGE.toString()]);
+      uiaScrollByWheelAtHwndMock.mockResolvedValue({ ok: false, scrolled: false });
+      await dispatchScrollWheel(hwndDest, { direction: "down", notch: 1 });
+      // The page's centre (508 + 200, 237 + 252.5), not the frame's (on the panel in a narrow window).
+      expect(uiaScrollByWheelAtHwndMock).toHaveBeenCalledWith({ hwnd: FRAME.toString(), wheelDeltaY: 120, wheelDeltaX: 0, pageWindows: [PAGE.toString()], pointX: 708, pointY: 490 });
+      // Tier 3 posts there too.
+      expect(win32PostMessageMock).toHaveBeenCalled();
+      for (const c of win32PostMessageMock.mock.calls) expect(c[3]).toBe(lp(708, 490));
+    });
+
+    it("…and Tier 3 reads the point again with those windows: a page covered meanwhile is refused, not posted to (gate 2 on #986)", async () => {
+      besidePanel();
+      uiaPageWindowsInContentsMock.mockResolvedValue([PAGE.toString()]);
+      // Tier 1 finds nothing; while it ran, another window came over the whole page.
+      uiaScrollByWheelAtHwndMock.mockImplementation(async () => {
+        wheelPointDeps.pointAt = () => ({ child: FRONT_PAGE, root: 0x600n });
+        return { ok: false, scrolled: false };
+      });
+      const r = await dispatchScrollWheel(hwndDest, { direction: "down", notch: 1 });
+      expect(win32PostMessageMock).not.toHaveBeenCalled();
+      expect(r).toMatchObject({ scrolled: false, reason: "target_unreachable", pageNotVisible: { why: "covered" } });
+    });
+
+    it("the contents area holds both (two pages side by side), none, or the read fails: as before", async () => {
+      for (const answer of [() => Promise.resolve([PAGE.toString(), "1282"]), () => Promise.resolve([]), () => Promise.reject(new Error("uia")), () => Promise.resolve(["x"])]) {
+        besidePanel();
+        uiaScrollByWheelAtHwndMock.mockReset();
+        uiaScrollByWheelAtHwndMock.mockResolvedValue({ ok: true, scrolled: true });
+        uiaPageWindowsInContentsMock.mockImplementation(answer);
+        await dispatchScrollWheel(hwndDest, { direction: "down", notch: 1 });
+        expect(uiaScrollByWheelAtHwndMock).toHaveBeenCalledWith({ hwnd: FRAME.toString(), wheelDeltaY: 120, wheelDeltaX: 0 });
+      }
+    });
+
+    it("the read does not answer within 500 ms: as before, without waiting for it (agy on #986)", async () => {
+      besidePanel();
+      uiaPageWindowsInContentsMock.mockImplementation(() => new Promise(() => {}));
+      uiaScrollByWheelAtHwndMock.mockResolvedValue({ ok: true, scrolled: true });
+      const t0 = Date.now();
+      await dispatchScrollWheel(hwndDest, { direction: "down", notch: 1 });
+      expect(Date.now() - t0).toBeLessThan(2000);
+      expect(uiaScrollByWheelAtHwndMock).toHaveBeenCalledWith({ hwnd: FRAME.toString(), wheelDeltaY: 120, wheelDeltaX: 0 });
+    });
+
+    it("a placed page does not ask the contents area", async () => {
+      shape(0);
+      uiaScrollByWheelAtHwndMock.mockResolvedValue({ ok: true, scrolled: true });
+      await dispatchScrollWheel(hwndDest, { direction: "down", notch: 1 });
+      expect(uiaPageWindowsInContentsMock).not.toHaveBeenCalled();
+    });
+  });
+
+  it("the frame's centre is covered (Q2'): every post carries a point where its own page shows", async () => {
+    shape(1100);
+    await postWheelToHwnd(FRAME, { direction: "down", notch: 3 });
+    expect(win32PostMessageMock).toHaveBeenCalled();
+    // Today's point was the frame's centre, 900,450, under the front window.
+    for (const c of win32PostMessageMock.mock.calls) expect(c[3]).not.toBe(lp(900, 450));
+    // The first grid point at x ≥ 1100: 0.9 of the width, on the top line (0.02 of the height).
+    for (const c of win32PostMessageMock.mock.calls) expect(c[3]).toBe(lp(Math.round(508 + 784 * 0.9), Math.round(237 + 505 * 0.02)));
+  });
+
+  it("the retry to the frame after a leaf post carries the page's point too", async () => {
+    shape(1100);
+    win32FindWheelLeafByHittestMock.mockReturnValue(PAGE);
+    // The frame's position is readable and does not move, so the retry fires.
+    win32GetScrollInfoMock.mockReturnValue({ nMin: 0, nMax: 1000, nPage: 100, nPos: 0, pageRatio: 0 });
+    await postWheelToHwnd(FRAME, { direction: "down", notch: 1 });
+    const targets = win32PostMessageMock.mock.calls.map((c) => c[0]);
+    expect(targets).toContain(PAGE);
+    expect(targets).toContain(FRAME);
+    for (const c of win32PostMessageMock.mock.calls) expect(c[3]).toBe(lp(Math.round(508 + 784 * 0.9), Math.round(237 + 505 * 0.02)));
+  });
+
+  it("its page visible nowhere: nothing is posted, and the outcome says why", async () => {
+    shape(null);
+    const r = await postWheelToHwnd(FRAME, { direction: "down", notch: 3 });
+    expect(win32PostMessageMock).not.toHaveBeenCalled();
+    expect(r).toEqual({ scrolled: false, channel: "postmessage", reason: "target_unreachable", pageNotVisible: { frame: FRAME, why: "covered" } });
+  });
+
+  it("fully covered (no page window, Q3): nothing is posted", async () => {
+    shape(null);
+    wheelPointDeps.surface = { ...wheelPointDeps.surface, descendants: () => [{ hwnd: 7n, className: "Intermediate D3D Window", visible: true, rect: PAGE_RECT }] };
+    const r = await postWheelToHwnd(FRAME, { direction: "down", notch: 3 });
+    expect(win32PostMessageMock).not.toHaveBeenCalled();
+    expect(r?.pageNotVisible?.why).toBe("no_page_window");
+  });
+
+  it("not a Chromium window (Excel): the point is the window's centre, as before", async () => {
+    shape(null, "XLMAIN");
+    await postWheelToHwnd(FRAME, { direction: "down", notch: 3 });
+    expect(win32PostMessageMock.mock.calls[0]![3]).toBe(lp(900, 450));
+  });
+
+  it("Windows cannot be asked who is at a point: the point is the window's centre, as before", async () => {
+    shape(1100);
+    wheelPointDeps.pointAt = () => undefined;
+    await postWheelToHwnd(FRAME, { direction: "down", notch: 3 });
+    expect(win32PostMessageMock.mock.calls[0]![3]).toBe(lp(900, 450));
+  });
+
+  // internal #404 — win2 dev/404-window-road-point: a posted wheel is hit-tested inside the page at its point (W3);
+  // UIA moves only the document, whatever is under the point (W4), and with DevTools docked claimed delivered while
+  // nothing in the page moved (W5).
+  describe("the caller's point on the window road (internal #404)", () => {
+    const at = (x: number, y: number) => ({ screenX: x, screenY: y, frame: FRAME });
+    beforeEach(() => {
+      uiaScrollByWheelAtHwndMock.mockReset();
+      uiaScrollByWheelAtHwndMock.mockResolvedValue({ ok: true, scrolled: true });
+    });
+    it("a point on the visible page: Tier 1 is skipped and every post carries that point", async () => {
+      shape(500);
+      const told = vi.fn();
+      await dispatchScrollWheel({ kind: "hwnd", hwnd: FRAME }, { direction: "down", notch: 3, at: at(600, 400), onPointNotUsed: told });
+      expect(uiaScrollByWheelAtHwndMock).not.toHaveBeenCalled();
+      expect(win32PostMessageMock).toHaveBeenCalled();
+      for (const c of win32PostMessageMock.mock.calls) expect(c[3]).toBe(lp(600, 400));
+      // Told on each read that the point was used (undefined), never a reason.
+      expect(told.mock.calls.length).toBeGreaterThan(0);
+      expect(told.mock.calls.every((c) => c[0] === undefined)).toBe(true);
+    });
+    it("postWheelToHwnd on its own carries the point too", async () => {
+      shape(500);
+      await postWheelToHwnd(FRAME, { direction: "down", notch: 1, at: at(1200, 700) });
+      for (const c of win32PostMessageMock.mock.calls) expect(c[3]).toBe(lp(1200, 700));
+    });
+    it("a point off the page: Tier 1 is tried as before, the caller is told, and Tier 3 posts at the page's own point", async () => {
+      shape(500);
+      uiaScrollByWheelAtHwndMock.mockResolvedValue({ ok: false, scrolled: false });
+      const told = vi.fn();
+      await dispatchScrollWheel({ kind: "hwnd", hwnd: FRAME }, { direction: "down", notch: 1, at: at(600, 180), onPointNotUsed: told });
+      expect(uiaScrollByWheelAtHwndMock).toHaveBeenCalledTimes(1);
+      expect(told).toHaveBeenCalledWith("off");
+      for (const c of win32PostMessageMock.mock.calls) expect(c[3]).toBe(lp(Math.round(508 + 784 / 2), Math.round(237 + 505 / 2)));
+    });
+    it("a point covered by another window while the page shows elsewhere: told 'covered', and the post goes where it shows", async () => {
+      shape(1100);
+      uiaScrollByWheelAtHwndMock.mockResolvedValue({ ok: false, scrolled: false });
+      const told = vi.fn();
+      await dispatchScrollWheel({ kind: "hwnd", hwnd: FRAME }, { direction: "down", notch: 1, at: at(600, 400), onPointNotUsed: told });
+      expect(told).toHaveBeenCalledWith("covered");
+      for (const c of win32PostMessageMock.mock.calls) expect(c[3]).toBe(lp(Math.round(508 + 784 * 0.9), Math.round(237 + 505 * 0.02)));
+    });
+    it("Tier 1 answers for a point off the page: the caller is still told", async () => {
+      shape(500);
+      const told = vi.fn();
+      const r = await dispatchScrollWheel({ kind: "hwnd", hwnd: FRAME }, { direction: "down", notch: 1, at: at(600, 180), onPointNotUsed: told });
+      expect(r).toEqual({ scrolled: true, channel: "uia", reason: "delivered_via_uia" });
+      expect(told).toHaveBeenCalledWith("off");
+    });
+    it("not a Chromium window: the point changes nothing (Tier 1 first, the window's centre)", async () => {
+      shape(null, "XLMAIN");
+      uiaScrollByWheelAtHwndMock.mockResolvedValue({ ok: false, scrolled: false });
+      const told = vi.fn();
+      await dispatchScrollWheel({ kind: "hwnd", hwnd: FRAME }, { direction: "down", notch: 1, at: at(600, 400), onPointNotUsed: told });
+      expect(uiaScrollByWheelAtHwndMock).toHaveBeenCalledTimes(1);
+      expect(win32PostMessageMock.mock.calls[0]![3]).toBe(lp(900, 450));
+      // Told on each read that the point was used (undefined), never a reason.
+      expect(told.mock.calls.length).toBeGreaterThan(0);
+      expect(told.mock.calls.every((c) => c[0] === undefined)).toBe(true);
+    });
+    it("a later read replaces an earlier one: covered before Tier 1, visible at Tier 3's read, no reason stands", async () => {
+      shape(1100);
+      uiaScrollByWheelAtHwndMock.mockImplementation(async () => {
+        wheelPointDeps.pointAt = () => ({ child: PAGE, root: FRAME });
+        return { ok: false, scrolled: false };
+      });
+      const told = vi.fn();
+      await dispatchScrollWheel({ kind: "hwnd", hwnd: FRAME }, { direction: "down", notch: 1, at: at(600, 400), onPointNotUsed: told });
+      expect(told.mock.calls.map((c) => c[0])).toEqual(["covered", undefined]);
+      for (const c of win32PostMessageMock.mock.calls) expect(c[3]).toBe(lp(600, 400));
+    });
+    it("a build without PostMessage: Tier 1 is not skipped for a point on the page", async () => {
+      shape(500);
+      nativeWin32Mock.win32PostMessage = undefined;
+      const r = await dispatchScrollWheel({ kind: "hwnd", hwnd: FRAME }, { direction: "down", notch: 1, at: at(600, 400) });
+      expect(uiaScrollByWheelAtHwndMock).toHaveBeenCalledTimes(1);
+      expect(r).toEqual({ scrolled: true, channel: "uia", reason: "delivered_via_uia" });
+    });
+    it("Windows cannot be asked at any point: kept, and the caller is told 'unreadable'", async () => {
+      shape(500);
+      wheelPointDeps.pointAt = () => undefined;
+      uiaScrollByWheelAtHwndMock.mockResolvedValue({ ok: false, scrolled: false });
+      const told = vi.fn();
+      await dispatchScrollWheel({ kind: "hwnd", hwnd: FRAME }, { direction: "down", notch: 1, at: at(600, 400), onPointNotUsed: told });
+      expect(told.mock.calls.map((c) => c[0])).toEqual(["unreadable", "unreadable"]);
+    });
+    it("nothing could be posted (PostMessage refused every chunk): the point note is taken back (codex on #982)", async () => {
+      shape(500);
+      uiaScrollByWheelAtHwndMock.mockResolvedValue({ ok: false, scrolled: false });
+      win32PostMessageMock.mockReturnValue(false);
+      const told = vi.fn();
+      const r = await dispatchScrollWheel({ kind: "hwnd", hwnd: FRAME }, { direction: "down", notch: 1, at: at(600, 180), onPointNotUsed: told });
+      expect(r).toBeNull();
+      expect(told.mock.calls.at(-1)).toEqual([undefined]);
+    });
+    it("no PostMessage and UIA failed: the point note is taken back", async () => {
+      shape(500);
+      uiaScrollByWheelAtHwndMock.mockResolvedValue({ ok: false, scrolled: false });
+      nativeWin32Mock.win32PostMessage = undefined;
+      const told = vi.fn();
+      expect(await dispatchScrollWheel({ kind: "hwnd", hwnd: FRAME }, { direction: "down", notch: 1, at: at(600, 180), onPointNotUsed: told })).toBeNull();
+      expect(told.mock.calls.map((c) => c[0])).toEqual(["off", undefined]);
+    });
+    it("no point: Tier 1 first, as before", async () => {
+      shape(500);
+      const r = await dispatchScrollWheel({ kind: "hwnd", hwnd: FRAME }, { direction: "down", notch: 1 });
+      expect(uiaScrollByWheelAtHwndMock).toHaveBeenCalledTimes(1);
+      expect(r).toEqual({ scrolled: true, channel: "uia", reason: "delivered_via_uia" });
+    });
+  });
+
+  // ADR-040 PR ③ — win2 (dev/adr-040-pr3): a hidden page keeps its last shown ScrollPercent and jumps to that
+  // + one step, answering "unchanged", the same as a page at its end; the refusal then said nothing moved.
+  describe("Tier 1 UIA is not tried on a Chromium window whose page is not visible", () => {
+    beforeEach(() => {
+      uiaScrollByWheelAtHwndMock.mockReset();
+      uiaScrollByWheelAtHwndMock.mockResolvedValue({ ok: true, scrolled: false, error: "SetScrollPercent returned Ok but pre/post percent unchanged" });
+    });
+    it("covered: no UIA call, no post, the outcome says why", async () => {
+      shape(null);
+      const r = await dispatchScrollWheel({ kind: "hwnd", hwnd: FRAME }, { direction: "down", notch: 5 });
+      expect(uiaScrollByWheelAtHwndMock).not.toHaveBeenCalled();
+      expect(win32PostMessageMock).not.toHaveBeenCalled();
+      expect(r).toEqual({ scrolled: false, channel: "postmessage", reason: "target_unreachable", pageNotVisible: { frame: FRAME, why: "covered" } });
+    });
+    it("minimized: no UIA call", async () => {
+      shape(1100);
+      wheelPointDeps.surface = { ...wheelPointDeps.surface, isIconic: () => true };
+      const r = await dispatchScrollWheel({ kind: "hwnd", hwnd: FRAME }, { direction: "down", notch: 5 });
+      expect(uiaScrollByWheelAtHwndMock).not.toHaveBeenCalled();
+      expect(r).toMatchObject({ pageNotVisible: { frame: FRAME, why: "minimized" } });
+    });
+    it("the control: its page visible somewhere, UIA is tried first as before", async () => {
+      shape(1100);
+      uiaScrollByWheelAtHwndMock.mockResolvedValue({ ok: true, scrolled: true });
+      const r = await dispatchScrollWheel({ kind: "hwnd", hwnd: FRAME }, { direction: "down", notch: 5 });
+      expect(uiaScrollByWheelAtHwndMock).toHaveBeenCalledTimes(1);
+      expect(r).toEqual({ scrolled: true, channel: "uia", reason: "delivered_via_uia" });
+    });
+    it("a read that throws (the window's rect) keeps the caller's point: UIA is tried, nothing throws (gate 2 on #971)", async () => {
+      shape(null);
+      wheelPointDeps.surface = { isIconic: () => false, isCloaked: () => false, descendants: () => [{ hwnd: 0x9n, className: "Intermediate D3D Window", visible: true, rect: { x: 0, y: 0, width: 1, height: 1 } }] };
+      wheelPointDeps.rectOf = () => { throw new Error("GetWindowRect failed"); };
+      uiaScrollByWheelAtHwndMock.mockResolvedValue({ ok: true, scrolled: true });
+      const r = await dispatchScrollWheel({ kind: "hwnd", hwnd: FRAME }, { direction: "down", notch: 5 });
+      expect(uiaScrollByWheelAtHwndMock).toHaveBeenCalledTimes(1);
+      expect(r).toEqual({ scrolled: true, channel: "uia", reason: "delivered_via_uia" });
+    });
+    it("the point is read again after Tier 1: a window covered further while UIA was awaited gets the new point (gate 2 on #971)", async () => {
+      shape(1100);
+      uiaScrollByWheelAtHwndMock.mockImplementation(async () => {
+        // While UIA runs, the front window moves over x < 1250 too.
+        wheelPointDeps.pointAt = (x) => (x >= 1250 ? { child: PAGE, root: FRAME } : { child: FRONT_PAGE, root: 0x600n });
+        return { ok: true, scrolled: false };
+      });
+      await dispatchScrollWheel({ kind: "hwnd", hwnd: FRAME }, { direction: "down", notch: 3 });
+      expect(win32PostMessageMock).toHaveBeenCalled();
+      for (const c of win32PostMessageMock.mock.calls) expect(c[3]).toBe(lp(Math.round(508 + 784 * 0.98), Math.round(237 + 505 * 0.02)));
+    });
+    it("the read after Tier 1 cannot be taken: the point found before Tier 1 stands, not the frame's centre (gate 2 on #971)", async () => {
+      shape(1100);
+      uiaScrollByWheelAtHwndMock.mockImplementation(async () => {
+        wheelPointDeps.pointAt = () => undefined; // WindowFromPoint can no longer be asked
+        return { ok: true, scrolled: false };
+      });
+      await dispatchScrollWheel({ kind: "hwnd", hwnd: FRAME }, { direction: "down", notch: 3 });
+      expect(win32PostMessageMock).toHaveBeenCalled();
+      for (const c of win32PostMessageMock.mock.calls) expect(c[3]).toBe(lp(Math.round(508 + 784 * 0.9), Math.round(237 + 505 * 0.02)));
+    });
+    it("the control: not a Chromium window (a covered Excel), UIA is tried as before", async () => {
+      shape(null, "XLMAIN");
+      uiaScrollByWheelAtHwndMock.mockResolvedValue({ ok: true, scrolled: true });
+      const r = await dispatchScrollWheel({ kind: "hwnd", hwnd: FRAME }, { direction: "down", notch: 5 });
+      expect(uiaScrollByWheelAtHwndMock).toHaveBeenCalledTimes(1);
+      expect(r).toEqual({ scrolled: true, channel: "uia", reason: "delivered_via_uia" });
+    });
   });
 });

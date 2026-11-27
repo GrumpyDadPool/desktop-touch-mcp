@@ -19,7 +19,7 @@ import path from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
-const PACKAGE_VERSION = "2.3.3";
+const PACKAGE_VERSION = "2.4.3";
 const RELEASE_TAG = `v${PACKAGE_VERSION}`;
 const REPO_API_URL = `https://api.github.com/repos/Harusame64/desktop-touch-mcp/releases/tags/${RELEASE_TAG}`;
 // The release zip for this machine. Windows (any arch, as before) gets the Windows build; Apple
@@ -35,7 +35,7 @@ export function assetNameFor(platform, arch) {
 const ASSET_NAME = assetNameFor(process.platform, process.arch) ?? WINDOWS_ASSET;
 const RELEASE_METADATA_FILE = ".desktop-touch-release.json";
 const RELEASE_MANIFEST = {
-  tagName: "v2.3.3",
+  tagName: "v2.4.3",
   // One SHA256 per release zip, written by the npm-publish job (scripts/update-sha.mjs).
   sha256: {
     "desktop-touch-mcp-windows.zip": "PENDING",
@@ -60,6 +60,24 @@ function fail(message) {
   console.error(`[desktop-touch-mcp] ${message}`);
   dropRunningMark();
   process.exit(1);
+}
+
+/**
+ * `fail()` for a failure that may follow a failed `fetch` (main's catch): exits 1 by letting the event loop end
+ * rather than by `process.exit`. On Windows, Node 24.19.0 aborts in libuv
+ * (`!(handle->flags & UV_HANDLE_CLOSING)`, async.c) when `process.exit` runs right after a failed fetch — the user saw
+ * a native assertion and an exit code that was not 1 (internal #290: 5/5, also with the response body
+ * cancelled first; exitCode instead: 5/5 exit 1, no assertion; 24.20.0 does not abort). A handle that
+ * left alive by mistake must not keep the launcher up, so `process.exit` still
+ * runs after `graceMs`, on a timer that does not itself hold the loop.
+ *
+ * @internal Exported for tests.
+ */
+export function failAfterFetch(message, { proc = process, graceMs = 3000 } = {}) {
+  console.error(`[desktop-touch-mcp] ${message}`);
+  dropRunningMark();
+  proc.exitCode = 1;
+  setTimeout(() => proc.exit(1), graceMs).unref();
 }
 
 /**
@@ -529,9 +547,9 @@ function stderrTail(stderr) {
 }
 
 /** Resolves with the command's stderr, which may be non-empty on success. */
-function run(command, args) {
+function run(command, args, env) {
   return new Promise((resolve, reject) => {
-    execFile(command, args, { windowsHide: true, maxBuffer: RUN_MAX_BUFFER }, (error, _stdout, stderr) => {
+    execFile(command, args, { windowsHide: true, maxBuffer: RUN_MAX_BUFFER, ...(env && { env }) }, (error, _stdout, stderr) => {
       if (error) {
         const tail = stderrTail(stderr);
         error.message = tail ? `${error.message}\n${tail}` : error.message;
@@ -543,19 +561,40 @@ function run(command, args) {
   });
 }
 
-async function expandZip(zipPath, destination) {
+/**
+ * The environment for Windows PowerShell 5.1 (`powershell.exe`): this process's, without `PSModulePath`.
+ *
+ * A client started from a PowerShell 7 prompt passes PowerShell 7's `PSModulePath` down, with its own module folder
+ * first. Windows PowerShell 5.1 then loaded PowerShell 7.7's `Microsoft.PowerShell.Archive`, whose `Expand-Archive`
+ * calls a .NET overload that .NET Framework does not have: "Cannot find an overload for "ExtractToDirectory" and the
+ * argument count: "3"", 0 of 6,690 files, and the install failed (win2, the 2.4.2 npx smoke). Without the variable,
+ * Windows PowerShell builds its own default module path. Windows reads environment names in any case, so every
+ * spelling of it is dropped. Exported for tests.
+ */
+export function windowsPowerShellEnv(env) {
+  return Object.fromEntries(Object.entries(env).filter(([name]) => name.toUpperCase() !== "PSMODULEPATH"));
+}
+
+export async function expandZip(zipPath, destination) {
   // macOS: unzip restores the zip's node_modules/.bin symlinks as links, and adds no quarantine
   // attribute — the ad-hoc-signed addon loads only when it is not quarantined (measured, M3).
   if (process.platform === "darwin") {
     return await run("unzip", ["-q", "-o", zipPath, "-d", destination]);
   }
-  const script = "& { param($zip, $dest) Expand-Archive -LiteralPath $zip -DestinationPath $dest -Force }";
+  // The archive module is the one that ships with the PowerShell running the script ($PSHOME), whatever the module path
+  // lists first: a PSModulePath persisted for the user (HKCU) can name PowerShell 7's folders too, and Windows
+  // PowerShell rebuilds its path from that even without the process variable (gate 2 on #991).
+  const script =
+    "& { param($zip, $dest) " +
+    "Import-Module -Name (Join-Path $PSHOME 'Modules\\Microsoft.PowerShell.Archive') -Force; " +
+    "Expand-Archive -LiteralPath $zip -DestinationPath $dest -Force }";
   const args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script, zipPath, destination];
 
   try {
-    return await run("powershell.exe", args);
+    return await run("powershell.exe", args, windowsPowerShellEnv(process.env));
   } catch (error) {
     if (error?.code !== "ENOENT") throw error;
+    // PowerShell 7 loads its own archive module from $PSHOME (above), so its environment is passed as it is.
     return await run("pwsh.exe", ["-NoLogo", ...args]);
   }
 }
@@ -1076,6 +1115,9 @@ function launchServer(releaseDir) {
   }
 
   child.on("error", (error) => {
+    // fail(), not failAfterFetch(): an "exit" may follow an "error", and its process.exit(code ?? 0) would
+    // turn the 1 into 0 (agy on #935). process.exit after a download does not abort on 24.19 (win2: only
+    // right after a failed fetch did).
     fail(`Failed to start release runtime: ${error.message}`);
   });
 
@@ -1140,6 +1182,6 @@ const launchedAsScript = isLaunchedAsScript(process.argv[1], import.meta.url);
 
 if (launchedAsScript) {
   main().catch((error) => {
-    fail(error instanceof Error ? error.message : String(error));
+    failAfterFetch(error instanceof Error ? error.message : String(error));
   });
 }

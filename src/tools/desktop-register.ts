@@ -23,6 +23,7 @@ import {
 } from "../engine/landing-advice.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { coercedBoolean } from "./_coerce.js";
+import { liveBlockerOf } from "./_window-blocker.js";
 import type { CollectionItemAdviceClass } from "../engine/collection-item.js";
 import { collectionItemRefusalAdviceFor, executorFailedAdviceFor, failCode, getSuggestsForCode } from "./_errors.js";
 import { DesktopFacade, type CandidateProvider, type DesktopSeeInput, type DesktopWindowMeta } from "./desktop.js";
@@ -85,12 +86,7 @@ import {
   getWindowRenderState,
   getWindowRoot,
   windowIsAlive,
-  getWindowOwner,
   isWindowEnabled,
-  enumTopLevelWindowHandles,
-  getWindowThreadId,
-  getWindowTitleW,
-  getWindowClassName,
 } from "../engine/win32.js";
 import { compareAimIdentity, type Aim, type WindowIdentity } from "../engine/aim.js";
 import { probeAim } from "../engine/aim-probe.js";
@@ -378,73 +374,21 @@ export function productionFindBlockingWindow(
       row("window_enabled", { root: root.toString(), outranksSnapshot });
       return outranksSnapshot ? { kind: "takes_input" } : cannotSay;
     }
-    // The top of the OWNER chain, walked by `GW_OWNER`. Not `GA_ROOTOWNER`: that walks `GetParent`,
-    // which returns the owner only for a popup-styled window, and a WinForms Form dialog is an
-    // overlapped window — owned by the main window, yet its own "root owner". Keyed on that, the
-    // WinForms `ShowDialog` and a MessageBox it opened fell out of the family, and the act answered
-    // ok:true again (win2, 2026-09-19, internal `e7f3980`). Bounded: an owner loop cannot exist in
-    // Windows, but a read that tears must not spin.
-    const ownerOf = deps.owner ?? getWindowOwner;
-    const topOwnerOf = (w: bigint): bigint => {
-      let at = w;
-      for (let i = 0; i < 32; i++) {
-        const next = ownerOf(at);
-        if (next === null || next === at) return at;
-        at = next;
-      }
-      return at;
-    };
-    const chainTop = topOwnerOf(root);
-    // The windows that OWN the entity's — never its blocker: a modal is owned by what it blocks, not
-    // the other way round. Without this, an owned palette the app disabled for its own reasons named
-    // its enabled main window as the dialog blocking it (gate 2, round 3).
-    const ownersOfRoot = new Set<bigint>();
-    for (let at = ownerOf(root), i = 0; at !== null && i < 32; at = ownerOf(at), i++) ownersOfRoot.add(at);
-    // **The dialog is the window of this owner family that is still live**: visible, enabled, not
-    // the entity's own — and of those, the one nearest the top of the Z-order. A modal disables the
-    // windows it blocks and stays enabled itself; a nested dialog sits above the one that opened it.
-    //
-    // The "last active popup" reading this replaced named whatever was activated last: a hidden
-    // popup Windows still remembers, or a palette the user clicked while the modal was up — and
-    // when WinForms' `MessageBox` had disabled that palette too, the check fell silent and the act
-    // answered `ok:true` under a real modal, the defect this exists to end (win2, 2026-09-19,
-    // internal `a24d9c3`). The family is every window whose `GW_OWNER` chain tops out
-    // where this one's does. The handle list is unfiltered and front-to-back (EnumWindows).
-    const isVisible = deps.isVisible ?? isPopupVisible;
-    const windows = (deps.topLevelWindows ?? enumTopLevelWindowHandles)();
-    const live = (w: bigint): boolean => w !== root && !ownersOfRoot.has(w) && isVisible(w) && isEnabled(w);
-    // **An ownerless modal is not in any family**: `MessageBox(NULL, …, MB_TASKMODAL)` and a WPF
-    // `ShowDialog()` with no `Owner` disable every top-level window of their THREAD and own none of
-    // them (gate 2, round 3 — the #126 shape again, one step out). A modal loop runs on the thread
-    // of the windows it blocks, so the thread is the family's fallback: asked only when the owner
-    // family has nothing live.
-    const threadOf = deps.threadOf ?? getWindowThreadId;
-    const rootThread = threadOf(root);
-    const popup =
-      windows.find((w) => live(w) && topOwnerOf(w) === chainTop) ??
-      (rootThread !== 0 ? windows.find((w) => live(w) && threadOf(w) === rootThread) : undefined) ??
-      null;
+    // The live window of its owner family, else of its thread (`_window-blocker.ts`).
+    const blocker = liveBlockerOf(root, deps);
     // Disabled with nothing live in its family or its thread: its own work, not a modal. Not a
     // ground to name — the snapshot check still runs.
-    if (popup === null) {
+    if (blocker === null) {
       row("disabled_no_live_window", { root: root.toString() });
       return cannotSay;
     }
-    const title = (deps.title ?? getWindowTitleW)(popup);
-    // Untitled is still a dialog: the ground is the disabled window, not the name. The handle is
-    // what a caller can use to reach it; a class name stands in for the missing title.
-    const name = title !== "" ? title : (deps.className ?? getWindowClassName)(popup) || "dialog";
-    row("blocked", { root: root.toString(), blocker: String(popup) });
-    return { kind: "blocked", blocker: { name, role: "dialog", hwnd: String(popup) } };
+    row("blocked", { root: root.toString(), blocker: String(blocker.hwnd) });
+    return { kind: "blocked", blocker: { name: blocker.name, role: "dialog", hwnd: String(blocker.hwnd) } };
   } catch {
     // Unreadable is not a ground: the snapshot check still runs.
     row("unreadable");
     return cannotSay;
   }
-}
-
-function isPopupVisible(hwnd: bigint): boolean {
-  return getWindowRenderState(hwnd)?.visible ?? false;
 }
 
 /**
@@ -636,11 +580,14 @@ export function createCachedProductionWindowsProvider(
         isMaximized: w.isMaximized,
         processName,
         // Internal #247: a hidden window is listed like any other. Say so, and whether its process
-        // is frozen — then what it shows is its last frame, not its contents now. Only hidden
-        // windows are asked (win2 measured every frozen window cloaked); a window on another
-        // virtual desktop is hidden and still running.
+        // is frozen — then what it shows is its last frame, not its contents now. Only hidden or
+        // minimised windows are asked; a window on another virtual desktop is hidden and still
+        // running. Minimised counts because a packaged app's frame is not cloaked when minimised:
+        // its content moves out to a cloaked top-level window and the app freezes (win2 measured
+        // Calculator 2026-10-28, internal #250), so asking cloaked windows alone left the frame
+        // unmarked.
         ...(w.isCloaked === true && { isCloaked: true as const }),
-        ...(w.isCloaked === true && isFrozen(w.hwnd) === true && { isFrozen: true as const }),
+        ...((w.isCloaked === true || w.isMinimized) && isFrozen(w.hwnd) === true && { isFrozen: true as const }),
       };
     });
     cached = { at: t, result };
@@ -898,9 +845,9 @@ export const desktopSeeSchema = {
 };
 
 export const desktopTouchSchema = {
-  lease:  leaseSchema.describe("Lease returned by desktop_discover. Expires after TTL; re-call desktop_discover if desktop_act fails with lease_expired."),
+  lease:  leaseSchema.describe("Lease returned by desktop_discover. Expires after TTL; re-call desktop_discover if desktop_act fails with lease_expired, or with lease_generation_mismatch (a later discover of the window replaced this lease's view)."),
   action: z.enum(["auto", "invoke", "click", "type", "setValue", "select"]).optional().describe(
-    "NOTE: action='select' is REFUSED on every target (action_not_offered) — nothing here offers it and no road performs it; click the item instead. " +
+    "action='select' selects a list, tree or grid item read through UI Automation whose affordances list 'select' (the same road as its click); on any other target it is REFUSED (action_not_offered) and nothing is done. " +
     "A click on a list, tree or grid item read through UI Automation selects it, as a single click does, except in Chromium-based content (UI Automation FrameworkId 'Chrome'), which keeps Invoke; action='invoke' opens or runs it when the item has a UI Automation Invoke (an item without one, such as a WPF list item, takes a single click either way). " +
     "type/setValue on a button, check box, radio button, hyperlink or menu item (as UI Automation reports it) is refused the same way. " +
     "Action to perform. 'auto' selects the best affordance from the entity. " +
@@ -1007,7 +954,7 @@ export function unusableHandleRefusal(target: TargetSpec | undefined): string | 
   if (target.windowTitle || target.tabId) return undefined;
   return (
     `desktop_discover: target.hwnd ${JSON.stringify(target.hwnd)} is not a window handle, which is a positive integer ` +
-    "(decimal, or hex with 0x) as desktop_state (focusedWindow.hwnd) and desktop_discover's windows[] give it. Nothing was read. " +
+    "of at most 32 bits (decimal, or hex with 0x) as desktop_state (focusedWindow.hwnd) and desktop_discover's windows[] give it. Nothing was read. " +
     "Pass a window handle or target.windowTitle, or omit target to read the foreground window."
   );
 }
@@ -2146,7 +2093,7 @@ export function registerDesktopTools(server: McpServer): void {
       "If response.warnings[] is non-empty, results may be partial — except dialog_resolved_via_owner_chain, parent_disabled_prefer_popup and target_title_mismatch, which say which window was read.",
       "response.constraints (when present) is a structured summary of provider limitations — use it to decide fallback without parsing warnings[] strings.",
       "constraints.entityZeroReason (when entities is empty) explains WHY: foreground_unresolved → add target.windowTitle; query_no_match → query matched nothing read (off-screen text, and text UIA does not expose — spreadsheet cell values, some document bodies and Java windows — are never in the list; a Word page is matched by the lines visible on it; with uia_tree_truncated it may also lie past the cap): scroll it into view and call again, or read visible text with screenshot(detail='ocr'); target_window_gone → the window target.hwnd named has closed; discover the window it belonged to, or call without target.hwnd; window_excluded → the target is excluded from every tool surface of this server (the key locker's own windows): nothing was read, and calling again returns the same, so target another window; window_frozen → the window's app is suspended by Windows (minimised or not shown): UI Automation reads nothing from it and a capture shows its last frame, so nothing was read — restore or show the window, then call again;",
-      "response.windows[] lists the top-level windows. isCloaked:true marks a window Windows hides (for example on another virtual desktop, or a packaged app's window while it is not shown) — it can still be running; isFrozen:true marks one whose app Windows has also suspended: it reads nothing and a capture of it is its last frame, not what it shows now.",
+      "response.windows[] lists the top-level windows. isCloaked:true marks a window Windows hides (for example on another virtual desktop, or a packaged app's window while it is not shown) — it can still be running; isFrozen:true marks a hidden or minimised window whose app Windows has suspended: it reads nothing and a capture of it is its last frame, not what it shows now.",
       "uia_blind_visual_incapable → the attached visual backend recognises nothing (the default build); waiting never changes it, so enable a recognising backend or use screenshot(ocrFallback=always) / V1 tools;",
       "uia_blind_visual_unready → retry when visual backend is ready or use screenshot(ocrFallback=always);",
       "uia_blind_visual_empty → use screenshot(ocrFallback=always) or V1 click_element;",
@@ -2155,7 +2102,7 @@ export function registerDesktopTools(server: McpServer): void {
       "constraints.uia=blind_single_pane → PWA/Electron/canvas; try view=debug or screenshot(ocrFallback=always);",
       "constraints.cdp=provider_failed → check --remote-debugging-port on the port the tab was opened on (browser_open's port, 9222 by default; after a server restart, call browser_open with that port again);",
       "constraints.terminal=provider_failed → use V1 terminal(action='read'/'send');",
-      "Recovery: no_provider_matched → add target.windowTitle or retry; uia_tree_truncated → the read stopped early (its element cap, or its time on a slow window) and later controls are missing: call again, and if it stays, scroll or narrow the view to the part you need; partial_results_only → compare with V1 click_element; entities_capped → the list was cut at its limit (maxEntities; 20 by default, 50 with view:'explore') and entitiesCapped says how many were read: raise maxEntities (up to 200), use view:'explore', or pass a query for the item you need;",
+      "Recovery: no_provider_matched → add target.windowTitle or retry; uia_tree_truncated → the read stopped early (its element cap, or its time on a slow window) and later controls are missing: call again, and if it stays, scroll or narrow the view to the part you need; partial_results_only → compare with V1 click_element; uia_read_while_busy → UI Automation was busy with another act, and this read may be missing controls: call again once that act has returned; entities_capped → the list was cut at its limit (maxEntities; 20 by default, 50 with view:'explore') and entitiesCapped says how many were read: raise maxEntities (up to 200), use view:'explore', or pass a query for the item you need;",
       "cdp_provider_failed → check --remote-debugging-port on the port the tab was opened on (browser_open's port, 9222 by default; after a server restart, call browser_open with that port again);",
       "visual_provider_unavailable / visual_provider_warming → server retried once (~200ms); if still warned, continue with structured lane or retry later;",
       "uia/terminal_provider_failed → use V1 tools (click_element / terminal(action='read'));",
@@ -2180,6 +2127,9 @@ export function registerDesktopTools(server: McpServer): void {
         "here is to be read as 'unavailable'. If ageMs is missing while observedAtMs is not, the two " +
         "clocks disagreed and the reply cannot be dated. It is NOT attention: that one is the UIA " +
         "cache's TTL and says 'ok' for a hung window.",
+      // internal #293 — said beside the field, so a reader does not take the label for the field's name.
+      "labelInferred:true on an entity: its own name is empty and the label is the text laid out beside it " +
+        "(a WPF Label for its TextBox); act on it by its lease as usual.",
       // Internal #158 — the per-entity answer to what freshness says per call. from='read' is about
       // the call, and a lane can still hand back something it did not look at; that is only visible
       // here.
@@ -2232,7 +2182,7 @@ export function registerDesktopTools(server: McpServer): void {
       landingAdvice(LANDING_ADVICE_TOOL_DESCRIPTION),
       "If ok=false, read 'reason':",
       "  lease_expired / lease_generation_mismatch / lease_digest_mismatch / entity_not_found → re-call desktop_discover; entity_not_found is also the answer when the element this act named is found gone at the act — UIA cannot find it, with evidence that it left and not only that a lookup missed it — or when desktop_discover handed it back from an earlier read and its label is no longer where it was; nothing was pressed or typed;",
-      "  modal_blocking → response.blockingElement (when present) names the blocker. role:'dialog' means a separate dialog window has disabled the target's window: blockingElement.hwnd is that dialog — re-call desktop_discover with target.hwnd=blockingElement.hwnd, answer it there, then retry (name is its title, which may be empty or shared, so neither click_element(name) nor focus_window(title=name) reaches it). Any other role: a window the desktop_discover snapshot holds, where the OS could not say whether it blocks this entity — with blockingElement.hwnd, re-call desktop_discover with target.hwnd=blockingElement.hwnd and answer it there; without it, dismiss via V1 click_element(name=blockingElement.name). Then re-call desktop_discover on the original target and act on the new lease — this refusal came from that snapshot, so the same lease is refused again;",
+      "  modal_blocking → response.blockingElement (when present) names the blocker. role:'dialog' means a separate dialog window has disabled the target's window: blockingElement.hwnd is that dialog — re-call desktop_discover with target.hwnd=blockingElement.hwnd, answer it there, then retry (name is its title, which may be empty or shared, so neither click_element(name) nor focus_window(title=name) reaches it). Any other role: a window the desktop_discover snapshot holds, where the OS could not say whether it blocks this entity — with blockingElement.hwnd, re-call desktop_discover with target.hwnd=blockingElement.hwnd and answer it there; without it, dismiss via V1 click_element(name=blockingElement.name). Then re-call desktop_discover on the original target and act on the new lease — this refusal came from that snapshot, so the same lease is refused again. With no blockingElement and response.detail naming a dialog in a browser page, the element is behind that dialog and nothing was clicked; detail lists what the dialog offers: answer it with one of those (desktop_discover lists them) or Escape, then re-call desktop_discover;",
       "  entity_outside_viewport → scroll it back via V1 scroll(action='to_element'/'raw'), or re-call desktop_discover if its window moved or closed;",
       "  origin_window_not_visible → the element's window is minimised or hidden — V1 focus_window(windowTitle) to restore it, then re-call desktop_discover;",
       "  coordinate_outside_reachable_bounds → the point is not on any connected monitor — the coordinates are stale: re-call desktop_discover (on builds without the native input module only the primary monitor is reachable; move the window there first). V1 click_element works without moving the cursor (not on a list, tree or grid item, whose Invoke opens, runs or edits it);",
@@ -2241,11 +2191,11 @@ export function registerDesktopTools(server: McpServer): void {
       "  aim_identity_changed → the window this act named has gone and its handle now names a different window (another process, or another window of the same program); nothing was done, and the lease describes a window that is gone. Re-call desktop_discover — do NOT retry with the same handle or by coordinate;",
       "  aim_occluded → another window drawn over the point would take the press, so nothing was done — by Windows' own hit test, which does not count an overlay that lets presses through there; a build whose native addon cannot ask Windows judges from the window list, where any window on top counts unless it has both WS_EX_TRANSPARENT and WS_EX_LAYERED. Bring the intended window forward, or use V1 click_element, which does not use coordinates (not on a list, tree or grid item, whose Invoke opens, runs or edits it) — re-calling desktop_discover alone does not help, the coordinates are already right;",
       "  aim_point_outside_window → the window is still open but its coordinates can no longer be followed (among them: minimised; resized, so the contents may have reflowed — refused even where the point still falls inside; moved while it was being read, so that snapshot has no single origin; measured by a lane whose moment cannot be established, such as a stored visual snapshot; or captured in a window other than the one this act named — a menu or dropdown has an origin of its own and is followed only while it is still what sits under the point); nothing was clicked. A window that moved WITHOUT resizing is followed automatically when the coordinates were measured in the same read that measured the window; a move large enough to put the point off the window is usually answered earlier, as entity_outside_viewport (that check does not look at uia / cdp / terminal entities). Re-call desktop_discover — do NOT retry by coordinate;",
-      "  aim_route_failed → the route to the window this act named failed (UIA for a click, UIA setValue + background write for type), and the act was NOT finished as a coordinate press. if_unexpected.detail names the failure when this server recognises it (not found, no pattern, disabled, read-only, the window did not answer, the classic client busy or unavailable): in these nothing was clicked or typed — except when it says the window stopped answering during the press or write, or that the press call failed after it was made: those may already have taken effect, so look at the window before anything else and do NOT press again, click_element included. When it says not found or names none: re-call desktop_discover, or try V1 click_element(name=…) on the same entity (not on a list, tree or grid item, whose Invoke opens, runs or edits it); when the route may have matched another element by the same text, click_element with controlType narrows it (not on a list, tree or grid item). When it says disabled, the element the route matched — or its whole window — does not take input now: answer or wait out whatever disabled it, then re-call desktop_discover; if it is refused the same way after that, the route may be matching another element by the same text, which click_element(name=…, controlType=…) narrows (not on a list, tree or grid item);",
+      "  aim_route_failed → the route to the window this act named failed (UIA for a click, UIA setValue + background write for type), and the act was NOT finished as a coordinate press. if_unexpected.detail names the failure when this server recognises it (not found, no pattern, disabled, read-only, the window did not answer, the classic client busy or unavailable, or a browser element covered in the page): in these nothing was clicked or typed — except when it says the window stopped answering during the press or write, or that the press call failed after it was made: those may already have taken effect, so look at the window before anything else and do NOT press again, click_element included. When it says not found or names none: re-call desktop_discover, or try V1 click_element(name=…) on the same entity (not on a list, tree or grid item, whose Invoke opens, runs or edits it); when the route may have matched another element by the same text, click_element with controlType narrows it (not on a list, tree or grid item). When it says disabled, the element the route matched — or its whole window — does not take input now: answer or wait out whatever disabled it, then re-call desktop_discover; if it is refused the same way after that, the route may be matching another element by the same text, which click_element(name=…, controlType=…) narrows (not on a list, tree or grid item). When it says a browser element is covered in the page, it names what covers it and what that offers: deal with that first, as a person would (one of its controls, or close it), then re-call desktop_discover — the element itself is fine, and a coordinate press would land on the cover;",
       "  keyboard_target_unsafe → the background write would not have reached the field this act named (the focus is on a different control or in a different window, the receiving control does not take typed text, or the field — or its window — is disabled); nothing was typed. if_unexpected.detail names which. For disabled, answer or wait out whatever disabled it, then re-call desktop_discover — it does not list a disabled field, so missing there means still disabled; clicking it does not help. For read_only on the field you named, that field does not take text — typing again will not change it; name the field that does. Otherwise put the focus on the field you named, then type again — if_unexpected.detail names the way back for the road this act took: on a window named by title, desktop_act(action='click') on the same entity does it; on a window named by handle no route here focuses a text field yet, so re-call desktop_discover by the window's title and click it from there (a common dialog's title resolves to a handle too, so that road does not open there). For other_window, V1 focus_window on the field's window first — it comes forward with the focus it last had, and a window over the field makes a click answer aim_occluded — do NOT type through the foreground instead;",
       "  foreground_not_allowed → typing into Windows Terminal needs the foreground, and it was not allowed (declined, dismissed, unanswered, cannot ask; the terminal in front, split, not a terminal tab, on another desktop, changed or unreadable; text or title that cannot be shown in full; or the paste failed); if_unexpected.detail says which, and whether anything was typed. Do NOT type into it another way after a no;",
       "  aim_blocked_by_excluded_window → a window this server may not act through is over the point, so nothing was done; the window you named is NOT the excluded one and is still actionable. Use V1 click_element, which does not use coordinates (not on a list, tree or grid item, whose Invoke opens, runs or edits it), or retry once the point is clear — do NOT retry by coordinate, and note that nothing in the response describes the window in the way;",
-      "  action_not_offered → the target does not offer this action and NOTHING WAS DONE — no road was taken, so it is not a failed executor. Ask for what you mean: action='click' presses it (a list, tree or grid item read through UI Automation, it selects) and 'invoke' invokes it; the entity's affordances say which actions it offers. No provider advertises 'select', so a select on any target is this refusal. A type or setValue on a control UI Automation reports as a button, check box, radio button, hyperlink or menu item is this refusal too: none of them takes text, and nothing was typed;",
+      "  action_not_offered → the target does not offer this action and NOTHING WAS DONE — no road was taken, so it is not a failed executor. Ask for what you mean: action='click' presses it (a list, tree or grid item read through UI Automation, it selects) and 'invoke' invokes it; the entity's affordances say which actions it offers. 'select' is offered only by a list, tree or grid item read through UI Automation that exposes SelectionItem (its affordances list it), so a select on any other target is this refusal — click the item instead. A type or setValue on a control UI Automation reports as a button, check box, radio button, hyperlink or menu item is this refusal too: none of them takes text, and nothing was typed;",
       "  value_not_applied → the write did not leave the value asked for. Either a type or setValue went through the native UI Automation client to a control that is not a text field (not Edit or Document), and its value read back unchanged for a moment after the write (nothing else was tried), or a type into Word's body after which the visible page text read back unchanged (it may have landed out of view), or a type into a WinForms combo box whose text then read back DIFFERENT (an AutoComplete may have completed it; the detail says what it held — set it again only if that is not the value you want), or a type or setValue whose UI Automation write failed after the field's value had changed to another value (part of it may have been written; nothing else was tried). For all but the combo box, do not retry it or type into the same control another way (on a WinForms NumericUpDown a keystroke landed at its caret); look at the field or document, or re-call desktop_discover, before writing again;",
       "  window_excluded → this window is excluded from every tool surface of this server (the key locker's own windows are); nothing was clicked and no route here can click it. Act on another window;",
       "  executor_failed → when if_unexpected.detail begins 'Nothing was typed' or 'Nothing was pressed', nothing was typed or pressed: do what detail says. When detail says the act may have taken effect or the item may be selected, look at the window first and do not press it again (click_element included). Otherwise the road this act took failed: for a click or invoke fall back to V1 tools (click_element / mouse_click / browser_click); for a type or setValue, focus the field and use V1 keyboard(action='type', method='foreground'). if_unexpected.try_next carries the lines for this act;",

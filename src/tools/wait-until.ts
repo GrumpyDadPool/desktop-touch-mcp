@@ -13,7 +13,7 @@ import {
 } from "../engine/win32.js";
 import { getElementBounds } from "../engine/uia-bridge.js";
 import { WindowExcludedError } from "../engine/tool-exclusion.js";
-import { evaluateInTab, portForTab } from "../engine/cdp-bridge.js";
+import { evaluateInTab, portForTab, listTabsLight } from "../engine/cdp-bridge.js";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // External hooks — set by terminal.ts and browser.ts after they load.
@@ -25,6 +25,47 @@ export type BrowserSearchHook = (params: {
   port?: number; tabId?: string;
   by: "text" | "regex" | "role" | "ariaLabel"; pattern: string; scope?: string;
 }) => Promise<Array<{ text: string; selector: string }>>;
+
+/**
+ * A browser_search that answered a failure other than "found nothing", as the registered hook passes it
+ * up: the envelope's code and its words, kept apart so the probe decides on the code and never on words
+ * that can carry the caller's pattern (/code-review: a regex "(wait timeout" read as WaitTimeout).
+ */
+export class BrowserSearchFailure extends Error {
+  constructor(readonly code: string, readonly detail: string) {
+    super(`${code}: ${detail}`);
+    this.name = "BrowserSearchFailure";
+  }
+}
+
+/**
+ * The bridge's words for a tabId that names no open tab (cdp-bridge.ts resolveTab), matched from their
+ * start. A tab id never comes back, so the wait answers at once rather than polling to its timeout: on
+ * main (mac) url_matches with a closed tab's id waited the full timeoutMs and answered WaitTimeout.
+ */
+const TAB_NOT_FOUND = /^Tab ".*" not found\. Available tab IDs:/s;
+/**
+ * Only when the FIRST look misses the tab: a tab that was there and closed during the wait (an OAuth popup
+ * that closes itself) is not a wrong argument, so later misses are waited past as before (/code-review).
+ */
+function tabNotFound(tabId: string | undefined, port: number, cause: unknown): Error {
+  return new Error(`InvalidArgs: target.tabId ${JSON.stringify(tabId ?? "")} names no open tab on port ${port} — list the tabs with browser_open`, { cause });
+}
+
+/**
+ * A tab's CDP session closed under a look. That is the tab's own socket, so it says nothing yet about the
+ * browser: win2 saw a tab closed mid-wait answer "CDP connection closed unexpectedly", read as
+ * BrowserNotConnected. The browser's tab list tells them apart: no list, the browser is gone; a list
+ * without the tab, the tab closed during the wait (waited past, as a tab-not-found after the first look
+ * is); the tab still listed, a passing drop the next look reconnects.
+ */
+async function afterClosedSession(look: LastLook, tabId: string | undefined, port: number, words: string, cause: unknown): Promise<null> {
+  const tabs = await listTabsLight(port).catch(() => null);
+  if (tabs === null) throw new Error(`BrowserNotConnected: ${words}`, { cause });
+  write(look, { error: tabId && !tabs.some((t) => t.id === tabId) ? "the tab closed during the wait" : words });
+  return null;
+}
+const CLOSED_SESSION = /^(CDP connection closed unexpectedly|CDP session is not open)/;
 
 let terminalReadHook: TerminalReadHook | null = null;
 let browserSearchHook: BrowserSearchHook | null = null;
@@ -366,23 +407,50 @@ function probeTerminalOutput(windowTitle: string, pattern: string, regex: boolea
 function probeUrlMatches(
   pattern: string,
   regex: boolean,
+  look: LastLook,
   port?: number,
   tabId?: string,
 ): () => Promise<{ url: string } | null> {
   const matcher = regex ? new RegExp(pattern) : null;
   // The tab's own port when none is given (gate 2 on #776, llm22 F13).
   const effectivePort = port ?? portForTab(tabId);
+  let looks = 0;
   return async () => {
+    const first = looks++ === 0;
     try {
       const url = (await evaluateInTab("location.href", tabId ?? null, effectivePort)) as string | null;
-      if (typeof url !== "string") return null;
+      if (typeof url !== "string") {
+        write(look, {});
+        return null;
+      }
+      // Cleared, not filled: the URL can carry an OAuth code, and only a page that did not answer
+      // is worth saying on a timeout.
+      write(look, {});
       const matched = matcher ? matcher.test(url) : url.includes(pattern);
       return matched ? { url } : null;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (TAB_NOT_FOUND.test(msg)) {
+        if (first) throw tabNotFound(tabId, effectivePort, err);
+        write(look, { error: "the tab closed during the wait" });
+        return null;
+      }
+      // A CDP call that did not answer in time is a page that is slow to answer (a script holding
+      // its thread, a dialog open), not a browser that is gone. Read as BrowserNotConnected, a busy
+      // page ended the wait at 15 s with "re-attach via browser_open" against a live connection.
+      // The bridge's exact prefix, as maybeBrowserEvalTimeoutFailure (browser.ts) keys off it.
+      if (msg.startsWith("CDP timeout:")) {
+        write(look, { error: msg });
+        return null;
+      }
+      if (CLOSED_SESSION.test(msg)) return afterClosedSession(look, tabId, effectivePort, msg, err);
       if (/not connected|econnrefused|cdp/i.test(msg)) {
+        if (msg.startsWith("BrowserNotConnected:")) throw err;
         throw new Error("BrowserNotConnected: " + msg, { cause: err });
       }
+      // Every road out writes the record, so an earlier poll's CDP timeout is not reported as the
+      // last look after later polls answered (/code-review).
+      write(look, {});
       return null;
     }
   };
@@ -391,24 +459,61 @@ function probeUrlMatches(
 function probeElementMatches(
   by: "text" | "regex" | "role" | "ariaLabel",
   pattern: string,
+  look: LastLook,
   port?: number,
   tabId?: string,
   scope?: string
 ): () => Promise<{ selector: string; text: string } | null> {
+  let looks = 0;
   return async () => {
+    const first = looks++ === 0;
     if (!browserSearchHook) return null;
     try {
       const results = await browserSearchHook({ port, tabId, by, pattern, scope });
+      write(look, {});
       if (results.length > 0) {
         return { selector: results[0]!.selector, text: results[0]!.text };
       }
       return null;
     } catch (err) {
-      // Bubble up "browser not connected" — no point polling against a dead CDP.
+      if (err instanceof BrowserSearchFailure) {
+        const { code, detail } = err;
+        // The words after the last "<code>: " (failWith writes "browser_search failed: <Code>: …").
+        const words = detail.includes(`${code}: `) ? detail.slice(detail.lastIndexOf(`${code}: `) + code.length + 2) : detail;
+        // What never compiles never will: answered at once, with the code first so the words are not read
+        // for one. browser_search answers an invalid regex as BrowserSearchNoResults, with its own prefix.
+        // First, since its words carry the pattern, which can hold anything below (codex on #1044).
+        if (detail.startsWith("browser_search: InvalidRegex")) {
+          throw new Error("InvalidArgs: target.pattern is not a valid regular expression", { cause: err });
+        }
+        // A browser that is gone: answered at once. A session that closed under the poll is told apart by
+        // the tab list, as url_matches does. The bridge's own words, matched where failWith puts them, not
+        // anywhere in the text.
+        if (code === "BrowserNotConnected") throw new Error(`BrowserNotConnected: ${words}`, { cause: err });
+        const bridgeWords = detail.replace(/^browser_search failed: /, "");
+        if (CLOSED_SESSION.test(bridgeWords)) return afterClosedSession(look, tabId, port ?? portForTab(tabId), bridgeWords, err);
+        if (TAB_NOT_FOUND.test(bridgeWords)) {
+          if (first) throw tabNotFound(tabId, port ?? portForTab(tabId), err);
+          write(look, { error: "the tab closed during the wait" });
+          return null;
+        }
+        if (/is not a valid selector/.test(detail)) {
+          throw new Error("InvalidArgs: target.scope is not a valid CSS selector", { cause: err });
+        }
+        // A CDP call that timed out (a busy page), a scope that matches nothing yet, anything else: may
+        // pass, so waited past and named on the timeout. A CDP timeout is kept from its own prefix, as
+        // url_matches records it.
+        const cdp = detail.indexOf("CDP timeout:");
+        write(look, { error: cdp >= 0 ? detail.slice(cdp) : `${code}: ${words}` });
+        return null;
+      }
       const msg = err instanceof Error ? err.message : String(err);
+      // Bubble up "browser not connected" — no point polling against a dead CDP.
       if (/not connected|econnrefused|cdp/i.test(msg)) {
+        if (msg.startsWith("BrowserNotConnected:")) throw err;
         throw new Error("BrowserNotConnected: " + msg, { cause: err });
       }
+      write(look, { error: msg });
       return null;
     }
   };
@@ -502,7 +607,7 @@ export const waitUntilHandler = async ({ condition, target, timeoutMs, intervalM
         if (!target.pattern) {
           return failWith("target.pattern is required for url_matches", "wait_until");
         }
-        probe = probeUrlMatches(target.pattern, target.regex ?? false, target.port, target.tabId);
+        probe = probeUrlMatches(target.pattern, target.regex ?? false, lastLook, target.port, target.tabId);
         break;
       case "element_matches":
         if (!target.by || !target.pattern) {
@@ -514,7 +619,7 @@ export const waitUntilHandler = async ({ condition, target, timeoutMs, intervalM
             "wait_until"
           );
         }
-        probe = probeElementMatches(target.by, target.pattern, target.port, target.tabId, target.scope);
+        probe = probeElementMatches(target.by, target.pattern, lastLook, target.port, target.tabId, target.scope);
         break;
       default: {
         const _exhaust: never = condition;
@@ -527,6 +632,10 @@ export const waitUntilHandler = async ({ condition, target, timeoutMs, intervalM
       return ok({ ok: true, condition, elapsedMs: r.elapsedMs, observed: r.value });
     }
 
+    // Copied now: a poll dropped at the deadline still runs and may write the record after this.
+    const look: LastLook = { ...lastLook };
+    const unfinished = r.unfinishedPollMs;
+    const slowPage = typeof look["error"] === "string" && look["error"].startsWith("CDP timeout:");
     return failCode(
       "WaitTimeout",
       `wait_until(${condition}) timed out after ${r.elapsedMs}ms`,
@@ -552,7 +661,19 @@ export const waitUntilHandler = async ({ condition, target, timeoutMs, intervalM
           // "check target.elementName" is the wrong recovery: the name was right and the ROAD was
           // wrong. The first round put the vocabulary line second and the machine showed an
           // envelope opening with advice that could not work.
-          ...earnedAdvice(lastLook),
+          // First only when NO look answered in the whole wait: then nothing was observed at all.
+          // A last look cut after others answered is often an ordinary read that started near the
+          // deadline, so it is said after the advice the earlier looks earned (/code-review).
+          ...(unfinished !== undefined && r.answeredPolls === 0
+            ? [`No look answered within timeoutMs (the first had run ${unfinished}ms), so nothing was observed. The window or page is answering slowly — a page busy with a script or holding a dialog does this`]
+            : []),
+          ...(slowPage
+            ? ["The page did not answer within the CDP call's own 15 s, so it was not read — it is busy (a script holding it, or a dialog open). Wait for it or close the dialog before waiting again"]
+            : []),
+          ...earnedAdvice(look),
+          ...(unfinished !== undefined && r.answeredPolls > 0
+            ? [`The last look was still running when timeoutMs ran out (it had run ${unfinished}ms)${Object.keys(look).length > 0 ? "; context.lastLook is the one before it" : ""}`]
+            : []),
           "Increase timeoutMs",
           "Verify the target is correct",
           "Inspect intermediate state with screenshot(detail='meta')",
@@ -561,7 +682,8 @@ export const waitUntilHandler = async ({ condition, target, timeoutMs, intervalM
           condition, target, timeoutMs,
           // What the last poll saw. Absent when the probe had nothing to say (a condition that does
           // not look at an element), rather than an empty object that reads as "it saw nothing".
-          ...(Object.keys(lastLook).length > 0 ? { lastLook } : {}),
+          ...(Object.keys(look).length > 0 ? { lastLook: look } : {}),
+          ...(unfinished !== undefined ? { lastPoll: { answered: false, ranMs: unfinished } } : {}),
         },
       },
     );
@@ -595,10 +717,10 @@ export function registerWaitUntilTool(server: McpServer): void {
   server.tool(
     "wait_until",
     buildDesc({
-      purpose: "Server-side poll for an observable condition — eliminates screenshot-polling loops when waiting for state changes.",
-      details: "condition selects what to watch: window_appears/window_disappears (target.windowTitle required), focus_changes (optional target.fromHwnd), element_appears/value_changes (target.windowTitle + target.elementName required, UIA; min 500ms interval), ready_state (target.windowTitle; visible + not minimized), terminal_output_contains (target.windowTitle + target.pattern required [+target.regex:true], needs terminal tools loaded), element_matches (target.by + target.pattern required, needs browser tools loaded), url_matches (target.pattern required [+target.regex:true]; matches the active tab's location.href via CDP — use for SPA route changes, redirects, OAuth flows). Returns {ok:true, elapsedMs, observed} on success, or WaitTimeout error with suggest hints. timeoutMs default 5000 (max 60000).",
-      prefer: "Use instead of run_macro({sleep:N}) + screenshot loops. Use terminal_output_contains to detect CLI command completion. Use element_matches for browser DOM readiness after navigation. Use url_matches when the URL is the most reliable signal (SPA routing / redirect cascades).",
-      caveats: "terminal_output_contains/element_matches/url_matches need a browser CDP connection (open --remote-debugging-port=9222 first). element_appears/value_changes spawn a UIA process per poll (interval floor 500ms). On timeout: {ok:false, code:'WaitTimeout', error, suggest:[...]}; suggest[] may open with a line earned by the last poll — read it, do not index. Those two also return context.lastLook: did the element resolve, why not, and for value_changes baseline/latest — the field's VALUE, so a masked credential arrives as mask characters. Other codes: 'ToolError' (validation / missing hook — read the message), 'BrowserNotConnected' (re-attach via browser_open), and 'WindowExcluded' for a target this server may not act through, answered at once rather than polled. Branch on code.",
+      purpose: "Server-side poll for an observable condition — replaces run_macro({sleep:N}) and screenshot-polling loops.",
+      details: "condition selects what to watch: window_appears/window_disappears (target.windowTitle required), focus_changes (optional target.fromHwnd), element_appears/value_changes (target.windowTitle + target.elementName required, UIA; min 500ms interval, except before the last look), ready_state (target.windowTitle; visible + not minimized), terminal_output_contains (target.windowTitle + target.pattern required [+target.regex:true], needs terminal tools loaded), element_matches (target.by + target.pattern required, needs browser tools loaded), url_matches (target.pattern required [+target.regex:true]; matches the active tab's location.href via CDP — use for SPA route changes, redirects, OAuth flows). Returns {ok:true, elapsedMs, observed} on success. timeoutMs default 5000 (max 60000).",
+      prefer: "Use terminal_output_contains to detect CLI command completion. Use element_matches for browser DOM readiness after navigation.",
+      caveats: "element_matches/url_matches need a browser CDP connection (browser_open first). On timeout: {ok:false, code:'WaitTimeout', error, suggest:[...]}; suggest[] may open with a line earned by the last poll — read it, do not index. element_appears/value_changes spawn a UIA process per poll and on timeout return context.lastLook: did the element resolve, why not, and for value_changes baseline/latest — the field's VALUE, so a masked credential arrives as mask characters; for url_matches and element_matches, context.lastLook.error says why the last read failed (CDP timeout, a scope matching nothing). For any condition, a poll unfinished at timeoutMs gives context.lastPoll {answered:false, ranMs}. Other codes: 'InvalidArgs' (a regex or scope that won't compile, an unknown tabId), 'ToolError' (validation / missing hook — read the message), 'BrowserNotConnected' (re-attach via browser_open), and 'WindowExcluded' for a target this server may not act through, answered at once rather than polled. Branch on code.",
       examples: [
         "wait_until({condition:'window_appears', target:{windowTitle:'Save As'}, timeoutMs:10000})",
         "wait_until({condition:'terminal_output_contains', target:{windowTitle:'Terminal', pattern:'$ '}, timeoutMs:30000})",

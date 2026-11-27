@@ -67,8 +67,8 @@ export interface RunActionGuardParams {
    * Set by keyboard tools after focusWindowForKeyboard successfully drove the target
    * to the foreground. Passed through to safe.keyboardTarget to bypass the
    * foreground==true fluent check (which can race with foreground-stealing protection
-   * between the post-focus EnumWindows and the guard's own snapshot). Other gates
-   * (identity, modal, dirty watermark, focused element) still run.
+   * between the post-focus EnumWindows and the guard's own snapshot). Only a lens that carries
+   * safe.keyboardTarget reads it (a lensId's lens); the auto lens for keyboard has identity only.
    */
   foregroundVerified?: boolean;
   /** Phase F: browser readiness policy (v3 §4.2, §12.3). Forwarded to evalBrowserReady. */
@@ -146,13 +146,25 @@ export interface FixRevalidationResult {
  * Checks: existence+TTL, tool match, consumed, and targetFingerprint (v3 §7.2 rule 3).
  * The fix is NOT consumed here — callers must call consumeFix() after execution.
  */
+/**
+ * The calls that take a `fixId` back, as the guard names them. A fix is offered only to one of these,
+ * and only when its builder made it for that tool — so a refused mouse_drag, browser_navigate,
+ * browser_eval, set_element_value or keyboard press is never told to approve with a fix (internal
+ * #378 spike; gate 2 on #953). Add a call here when its handler starts to consume a fix.
+ */
+export const FIX_CONSUMERS = ["mouse_click", "keyboard:type", "keyboard:sequence", "click_element", "browser_click"] as const;
+
 export function validateAndPrepareFix(
   fixId: string,
-  expectedTool: SuggestedFix["tool"]
+  expectedTool: SuggestedFix["tool"],
+  consumer?: (typeof FIX_CONSUMERS)[number],
 ): FixRevalidationResult {
   const fix = resolveFix(fixId);
   if (!fix) return { ok: false, errorCode: "FixNotFoundOrExpired" };
   if (fix.tool !== expectedTool) return { ok: false, errorCode: "FixToolMismatch" };
+  if (consumer !== undefined && fix.offeredTo !== undefined && fix.offeredTo !== consumer) {
+    return { ok: false, errorCode: "FixToolMismatch" };
+  }
   if (fix.consumed) return { ok: false, errorCode: "FixAlreadyConsumed" };
   // v3 §7.2 rule 3: fingerprint must still match
   if (!revalidateFingerprint(fix)) return { ok: false, errorCode: "FixTargetMismatch" };
@@ -308,6 +320,26 @@ function titlelessHandleStep(): string {
   return lister === null
     ? "That hwnd is a live window, and the enumeration this guard reads does not list it — so it cannot be named "
     : `That hwnd is a live window, and the enumeration this guard and ${lister} both read does not list it — so neither can name it `;
+}
+
+/**
+ * Internal #309 — when some of the windows a title matched are minimised, say which, and name the
+ * handle of the one on screen. A minimised window with the same title (the same page minimised in
+ * another browser) makes a keyboard write refuse though only one window is on screen, and the
+ * generic line above does not say why. The guard still refuses rather than choosing the shown window
+ * (the user's decision, 2026-10-28): if the caller meant the minimised one, keys would go elsewhere.
+ * `@active` is offered for keyboard only, the one tool that pins it to the foreground handle (#858).
+ */
+export function minimisedTwinsNote(
+  matches: { shown: string[]; minimised: string[] } | undefined,
+  actionKind: ActionKind,
+): string {
+  if (!matches || matches.minimised.length === 0) return "";
+  const total = matches.shown.length + matches.minimised.length;
+  const minimised = `${matches.minimised.length} of the ${total} windows with this title ${matches.minimised.length === 1 ? "is" : "are"} minimised (hwnd ${matches.minimised.join(", ")})`;
+  if (matches.shown.length !== 1) return `. ${minimised}`;
+  const active = actionKind === "keyboard" ? `, or windowTitle "@active" while it is in front` : "";
+  return `. ${minimised}. To act on the one on screen, pass hwnd "${matches.shown[0]}"${active}`;
 }
 
 function nextStepFor(
@@ -1031,7 +1063,7 @@ export async function runActionGuard(
           kind: "auto",
           status: "ambiguous_target",
           canContinue: false,
-          next: nextStepFor("ambiguous_target"),
+          next: nextStepFor("ambiguous_target") + minimisedTwinsNote(resolved.titleMatches, actionKind),
         },
         block: true,
       };
@@ -1129,11 +1161,18 @@ export async function runActionGuard(
       clickCoordinates,
       fixCarryingArgs
     );
-    if (fix) {
-      const stored = storeFix(fix);
+    // A fix is offered only to the tool that consumes it. The kinds share builders, so a refused
+    // mouse_drag was handed a mouse_click fix at its start (or end) point — approving it CLICKED the
+    // point the guard had just refused, instead of dragging — and browser_navigate / browser_eval, and
+    // set_element_value, were told to approve with browser_click / click_element, which do something
+    // else or nothing (internal #378 spike, win2). The tool's own retry advice stays in `next`.
+    const [refusedTool, refusedAction] = toolName.split(":");
+    const consumes = (FIX_CONSUMERS as readonly string[]).includes(toolName);
+    if (fix && consumes && fix.tool === refusedTool) {
+      const stored = storeFix({ ...fix, offeredTo: toolName });
       result.suggestedFix = stored;
-      const toolHint = fix.tool === "mouse_click" ? "mouse_click" : `${fix.tool}`;
-      result.summary.next += ` fixId="${stored.fixId}" is available — call ${toolHint}({fixId}) to approve.`;
+      const call = refusedAction ? `${refusedTool}({action:'${refusedAction}', …, fixId})` : `${refusedTool}({fixId})`;
+      result.summary.next += ` fixId="${stored.fixId}" is available — call ${call} to approve.`;
     }
   }
 

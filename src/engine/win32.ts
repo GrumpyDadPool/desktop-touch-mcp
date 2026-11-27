@@ -26,7 +26,9 @@ function requireNativeWin32(): NonNullable<typeof nativeWin32> {
 const GWL_EXSTYLE   = -20;
 const GWL_STYLE     = -16;
 const WS_EX_TOPMOST = 0x00000008;
+const GW_HWNDNEXT   = 2;
 const GW_OWNER      = 4;
+const GW_CHILD      = 5;
 const GA_PARENT     = 1;
 const GA_ROOT       = 2;
 const GA_ROOTOWNER  = 3;
@@ -233,6 +235,15 @@ export function getWindowTitleW(hwnd: unknown): string {
  * Get the current bounding rectangle of a window by its HWND.
  * Returns null if the window no longer exists or the call fails.
  */
+/** Whether the window is maximized (`IsZoomed`). Null when it cannot be asked. */
+export function isWindowMaximized(hwnd: unknown): boolean | null {
+  try {
+    return requireNativeWin32().win32IsZoomed!(hwnd as bigint);
+  } catch {
+    return null;
+  }
+}
+
 export function getWindowRectByHwnd(hwnd: unknown): { x: number; y: number; width: number; height: number } | null {
   try {
     const rect = requireNativeWin32().win32GetWindowRect!(hwnd as bigint);
@@ -324,14 +335,29 @@ export function getWindowRenderState(hwnd: unknown): WindowRenderState | null {
 
 /** Restore a minimized window and bring it to the foreground.
  *  Returns the actual window rect after restoration, plus force-focus result when opts.force=true.
- *  @param force When true, use AttachThreadInput to bypass Windows foreground-stealing protection. */
+ *  @param force When true, use AttachThreadInput to bypass Windows foreground-stealing protection.
+ *
+ *  SW_RESTORE goes only to a minimized window. On a maximized one it is not a no-op: it turns the
+ *  window to its normal size (internal #307, a maximized Chrome after focus_window). A window
+ *  minimized from maximized still comes back maximized. Without the IsIconic binding it restores
+ *  as before, so a minimized window is never left minimized. A hidden window that is not
+ *  minimized gets SW_SHOW, which shows it at its current size (SW_RESTORE used to show it too).
+ *  @param unmaximize When true, send SW_RESTORE whatever the state, so a maximized window turns to
+ *  its normal size: window_dock needs that before it resizes (codex on #870). */
 export function restoreAndFocusWindow(
   hwnd: unknown,
-  opts?: { force?: boolean }
+  opts?: { force?: boolean; unmaximize?: boolean }
 ): { x: number; y: number; width: number; height: number; forceFocusOk?: boolean } {
+  const SW_SHOW = 5;
   const SW_RESTORE = 9;
   const w32 = requireNativeWin32();
-  if (typeof hwnd === "bigint") w32.win32ShowWindow!(hwnd, SW_RESTORE);
+  if (typeof hwnd === "bigint") {
+    if (opts?.unmaximize || (w32.win32IsIconic ? w32.win32IsIconic(hwnd) : true)) {
+      w32.win32ShowWindow!(hwnd, SW_RESTORE);
+    } else if (w32.win32IsWindowVisible && !w32.win32IsWindowVisible(hwnd)) {
+      w32.win32ShowWindow!(hwnd, SW_SHOW);
+    }
+  }
   let forceFocusOk: boolean | undefined;
   if (opts?.force) {
     const fr = forceSetForegroundWindow(hwnd);
@@ -603,9 +629,18 @@ export function getWindowIdentity(hwnd: unknown): ProcessIdentity {
  * or minimised)? Its window is still listed and can be captured, but the frame is the last one
  * before it stopped and UI Automation reads nothing. `null` when it cannot be told (no pid, the
  * process cannot be opened, an addon without the export) — never read as "running".
+ *
+ * A packaged app's frame (`ApplicationFrameWindow`) is asked about through its content
+ * (`isFrameContentFrozen`): the frame's own process, ApplicationFrameHost, is never frozen (#250).
  */
 export function isWindowProcessFrozen(hwnd: bigint): boolean | null {
-  const pid = getWindowProcessId(hwnd);
+  let className = "";
+  try { className = requireNativeWin32().win32GetClassName?.(hwnd) ?? ""; } catch { /* keep "" */ }
+  if (className === APPLICATION_FRAME_CLASS) return isFrameContentFrozen(hwnd);
+  return isProcessFrozen(getWindowProcessId(hwnd));
+}
+
+function isProcessFrozen(pid: number): boolean | null {
   if (pid === 0) return null;
   try {
     const frozen = requireNativeWin32().win32ProcessIsFrozen?.(pid);
@@ -613,6 +648,56 @@ export function isWindowProcessFrozen(hwnd: bigint): boolean | null {
   } catch {
     return null;
   }
+}
+
+const APPLICATION_FRAME_CLASS = "ApplicationFrameWindow";
+const CORE_WINDOW_CLASS = "Windows.UI.Core.CoreWindow";
+
+/**
+ * Internal #250 — whether the app shown in a packaged app's frame window is frozen.
+ *
+ * MEASURED by win2 (2026-10-27, read-only, Settings and Xbox hidden, Calculator shown): while shown
+ * the content `CoreWindow` is a child of the frame; while hidden and frozen it is top-level and no
+ * parent, owner or child link leads to it. What holds both ways is the frame's window AUMID equal to
+ * the content process's AUMID (the content window's own property is empty). So a child `CoreWindow`
+ * is taken first, and failing that the top-level `CoreWindow`s whose process has the frame's AUMID.
+ *
+ * Every content process frozen → `true`, every one running → `false`. A frame with no AUMID (an
+ * explorer.exe frame has none), no content found, or contents that disagree (two instances of one
+ * app) → `null`: which one this frame shows cannot be told.
+ */
+function isFrameContentFrozen(frame: bigint): boolean | null {
+  const pids = new Set<number>();
+  try {
+    const w32 = requireNativeWin32();
+    // A frame has a handful of children (TitleBar ×2, InputSink and the content); the bound only
+    // keeps a broken sibling chain from spinning.
+    let child = w32.win32GetWindow?.(frame, GW_CHILD) ?? null;
+    for (let n = 0; child !== null && n < 64; n++) {
+      if (w32.win32GetClassName?.(child) === CORE_WINDOW_CLASS) pids.add(getWindowProcessId(child));
+      child = w32.win32GetWindow?.(child, GW_HWNDNEXT) ?? null;
+    }
+    if (pids.size === 0) {
+      const aumid = w32.win32GetWindowAppUserModelId?.(frame);
+      if (typeof aumid !== "string" || aumid === "") return null;
+      // AUMIDs compare without case (they are package family names and app ids).
+      const want = aumid.toLowerCase();
+      for (const h of w32.win32EnumTopLevelWindows?.() ?? []) {
+        if (w32.win32GetClassName?.(h) !== CORE_WINDOW_CLASS) continue;
+        const pid = getWindowProcessId(h);
+        if (pid === 0 || pids.has(pid)) continue;
+        if (w32.win32GetProcessAppUserModelId?.(pid)?.toLowerCase() === want) pids.add(pid);
+      }
+    }
+  } catch {
+    return null;
+  }
+  pids.delete(0);
+  if (pids.size === 0) return null;
+  const answers = [...pids].map(isProcessFrozen);
+  if (answers.every((a) => a === true)) return true;
+  if (answers.every((a) => a === false)) return false;
+  return null;
 }
 
 export function getProcessCommandLineByPid(pid: number): string[] | null {
@@ -792,6 +877,27 @@ export async function captureWindowWgc(
  * Return the HWND of the currently active (foreground) window.
  * Cheaper than enumWindowsInZOrder() when only foreground identity is needed.
  */
+/**
+ * The foreground window, with "none" and "could not ask" kept apart: `null` when the OS answers that
+ * no window is in front (a locked workstation, the secure desktop, an activation in flight);
+ * `undefined` when it could not be asked (no addon, no binding, a throw). `getForegroundHwnd` folds
+ * both into null (internal #387, gate 2 on #956).
+ */
+export function readForegroundHwnd(): bigint | null | undefined {
+  let w32: ReturnType<typeof requireNativeWin32>;
+  try {
+    w32 = requireNativeWin32();
+  } catch {
+    return undefined;
+  }
+  if (!w32.win32GetForegroundWindow) return undefined;
+  try {
+    return w32.win32GetForegroundWindow() ?? null;
+  } catch {
+    return undefined;
+  }
+}
+
 export function getForegroundHwnd(): bigint | null {
   try {
     return requireNativeWin32().win32GetForegroundWindow!();
@@ -1206,3 +1312,45 @@ export function getWindowDpi(hwnd: unknown): number {
     return 96;
   }
 }
+
+/**
+ * ADR-040 — a frame's descendant windows, breadth-first to depth 3 and at most 64, each with its class,
+ * visibility and screen rect. Enough for a Chromium frame, whose page RWH is a direct child (win2,
+ * dev/306-viewport); the bounds only keep a broken sibling chain from spinning. Throws when the addon
+ * cannot walk windows, so the caller can tell "could not read" from "nothing there".
+ */
+export function listDescendantWindows(
+  frame: bigint,
+): Array<{ hwnd: bigint; className: string; visible: boolean; rect: { x: number; y: number; width: number; height: number } | null }> {
+  const w32 = requireNativeWin32();
+  if (!w32.win32GetWindow || !w32.win32GetClassName || !w32.win32IsWindowVisible) {
+    throw new Error("listDescendantWindows: the native addon cannot walk child windows");
+  }
+  const out: Array<{ hwnd: bigint; className: string; visible: boolean; rect: { x: number; y: number; width: number; height: number } | null }> = [];
+  let level: bigint[] = [frame];
+  for (let depth = 0; depth < 3 && level.length > 0 && out.length < 64; depth++) {
+    const next: bigint[] = [];
+    for (const parent of level) {
+      let child = w32.win32GetWindow(parent, GW_CHILD) ?? null;
+      for (let n = 0; child !== null && n < 64 && out.length < 64; n++) {
+        out.push({
+          hwnd: child,
+          className: w32.win32GetClassName(child) ?? "",
+          visible: w32.win32IsWindowVisible(child),
+          rect: getWindowRectByHwnd(child),
+        });
+        next.push(child);
+        child = w32.win32GetWindow(child, GW_HWNDNEXT) ?? null;
+      }
+    }
+    level = next;
+  }
+  return out;
+}
+
+/** ADR-040 — the real dependencies of `resolvePageSurface` (engine/page-surface.ts). */
+export const pageSurfaceDeps = {
+  isIconic: (hwnd: bigint): boolean => requireNativeWin32().win32IsIconic?.(hwnd) ?? false,
+  isCloaked: (hwnd: bigint): boolean => isWindowCloaked(hwnd),
+  descendants: listDescendantWindows,
+};

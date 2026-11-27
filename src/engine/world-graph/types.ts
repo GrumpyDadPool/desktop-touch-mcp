@@ -2,7 +2,8 @@ import type { Rect } from "../vision-gpu/types.js";
 
 export type { Rect };
 
-export type UiEntityRole = "button" | "textbox" | "link" | "menuitem" | "label" | "unknown";
+/** `listitem`: a list, tree or grid item (internal #233 PR2). */
+export type UiEntityRole = "button" | "textbox" | "link" | "menuitem" | "listitem" | "label" | "unknown";
 
 /**
  * Source-specific locators for an entity.
@@ -25,6 +26,12 @@ export interface EntityLocator {
     rootKey: string;
     elementKey: string;
     unique?: boolean;
+    /**
+     * internal #271 — for an element that was not unique: its siblings as read
+     * (`siblingSignature`, src/tools/mac/ax-provider.ts). The act refuses when they are not the same
+     * now: another alike element at the same path and frame has other siblings.
+     */
+    siblings?: string;
   };
   /** UIA: element identified by AutomationId and/or accessible name. */
   uia?: {
@@ -79,6 +86,12 @@ export interface EntityLocator {
      * addon): absence is "not said", never "not modal".
      */
     isModal?: boolean;
+    /**
+     * internal #321 — where the element sits in the tree the read walked: `/<ControlType>[<index among
+     * siblings>]` per level from the read's root. Compared only within one read, to tell whether an
+     * element is below a `Window`. Absent when the read did not record it.
+     */
+    path?: string;
   };
   /** CDP: element identified by CSS selector, optionally scoped to a tab. */
   cdp?: { selector?: string; tabId?: string };
@@ -150,6 +163,15 @@ export interface UiEntity {
   entityId: string;
   role: UiEntityRole;
   label?: string;
+  /**
+   * internal #293 — `label` was not the element's own name: its UIA Name is empty and the label is the text
+   * laid out beside it (a WPF `Label.Target`). It names the field for a reader and a `query`; the element is
+   * still addressed by its AutomationId.
+   */
+  labelInferred?: boolean;
+  /** internal #420 — the row words added to `label` to tell same-named controls apart; a query leaves them out. */
+  labelContext?: string;
+
   /**
    * Current value of the entity (UIA ValuePattern, CDP el.value, terminal prompt text).
    * Used by computeDiff to detect value_changed after a type/select action.

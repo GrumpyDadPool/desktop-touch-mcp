@@ -22,12 +22,18 @@ vi.mock(import("../../src/engine/win32.js"), async (importOriginal) => {
     // PR #209 Round 1 P2-3); if a future test exercises an alias-style
     // `windowTitle: 'pwsh'` against a target titled differently, those
     // mocks will need to be re-added explicitly.
-    getWindowClassName: vi.fn(() => ""),
+    // internal #286: a readable class that is not Windows Terminal ("" is a failed read, checked as WT).
+    getWindowClassName: vi.fn(() => "TestTerminalClass"),
   };
 });
 
 vi.mock("../../src/engine/bg-input.js", () => ({
-  canInjectViaPostMessage: vi.fn(() => ({ supported: false, reason: "class_unknown" })),
+  // internal #340
+  ctrlCNotAlone: (t: string) => t.includes("\u0003") && t !== "\u0003",
+  CTRL_C_ALONE_HINT: "send U+0003 alone",
+  // internal #286: a read class that is neither a classic console nor Windows Terminal (class_unknown is a
+  // failed read, which is checked as Windows Terminal).
+  canInjectViaPostMessage: vi.fn(() => ({ supported: false, reason: "chromium", className: "TestTerminalClass" })),
   postCharsToHwnd: vi.fn(),
   postEnterToHwnd: vi.fn(),
   injectViaForegroundFlash: vi.fn(() => ({ ok: true, result: {} })),
@@ -53,9 +59,12 @@ vi.mock("../../src/engine/ocr-bridge.js", () => ({
   recognizeWindow: vi.fn(),
   ocrWordsToLines: vi.fn(),
   detectOcrLanguage: () => "en",
+  ocrLanguageUsed: () => undefined,
+  ocrLanguageWarning: () => null,
 }));
 
 vi.mock("../../src/engine/identity-tracker.js", () => ({
+  handleObservationKey: (hwnd: bigint) => `hwnd:${hwnd}`,
   observeTarget: vi.fn(() => ({ identity: {}, invalidatedBy: null, previousTarget: null })),
   buildCacheStateHints: vi.fn(() => ({})),
   toTargetHints: vi.fn(() => ({})),

@@ -17,7 +17,7 @@
 
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { keyLockerDisabled } from "./key-locker-switch.js";
@@ -33,6 +33,7 @@ import {
 import type { PaneAnchor } from "./inject-target.js";
 import { SessionTracker } from "./session-tracker.js";
 import { SshSessionWatch, type ProcessSnapshot } from "./ssh-session-watch.js";
+import { aliasExists } from "../../utils/path-exists.js";
 
 /** Typed reject when a secret op is attempted before first-run consent is accepted (L4 §2). */
 export class KeyLockerConsentRequiredError extends Error {
@@ -80,6 +81,38 @@ const CONSENT_FILE = "consent.json";
 /** The Win32 class of a CLASSIC conhost console window — the ONLY window L2 injection can target (the
  *  `Injection.cs` ReVerify positive-allowlist). Windows Terminal is a XAML host with a different class. */
 const CONSOLE_WINDOW_CLASS = "ConsoleWindowClass";
+
+/**
+ * The PowerShell a `launch_console` pane runs first, before its prompt: set the output codepage to
+ * UTF-8 (La-0), set the window title the claim polls for, then let Ctrl+C reach the pane again.
+ *
+ * Why Ctrl+C was ignored (internal #344; measured by win2 2026-11-09 with the real key: 0 of 3
+ * interrupts, ConsoleFlags 3 in powershell, 1 in conhost): the pane is started by
+ * `spawn(cmd, ..., {detached: true})`, and libuv passes `detached` to CreateProcess as
+ * DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP. A new process group starts with an implicit
+ * SetConsoleCtrlHandler(NULL, TRUE) — Ctrl+C ignored — and that state is inherited by every child:
+ * cmd -> conhost -> powershell -> whatever the pane runs. A server that itself inherited it passes it
+ * on too, so changing the spawn alone does not fix every case (win2: 0 of 3 from such a server).
+ * Clearing it in the pane's own shell does: SetConsoleCtrlHandler(NULL, FALSE) restores normal Ctrl+C
+ * handling there, and the commands it starts inherit that (win2: 3 of 3, from a clean and from such a
+ * server; ConsoleFlags 2). A pane under Windows Terminal never had the flag (its parent is the terminal).
+ *
+ * After the title, so the claim does not wait on Add-Type (win2: launch time unchanged). When the call
+ * throws or returns false, the pane says so in one line rather than quietly keep ignoring Ctrl+C.
+ * The title goes into a single-quoted string, so it must hold no quote: only the nonce titles the
+ * manager makes are accepted.
+ */
+export function paneSetupCommand(title: string): string {
+  if (!/^[A-Za-z0-9._-]+$/.test(title)) throw new Error(`paneSetupCommand: unexpected title ${JSON.stringify(title)}`);
+  return (
+    "try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new() } catch {}; " +
+    `$Host.UI.RawUI.WindowTitle = '${title}'; ` +
+    "try { Add-Type -Namespace DesktopTouch -Name ConsoleCtrl -MemberDefinition " +
+    "'[DllImport(\"kernel32.dll\")] public static extern bool SetConsoleCtrlHandler(System.IntPtr handler, bool add);'; " +
+    "if (-not [DesktopTouch.ConsoleCtrl]::SetConsoleCtrlHandler([System.IntPtr]::Zero, $false)) { throw 'SetConsoleCtrlHandler returned false' } } " +
+    "catch { Write-Host \"desktop-touch: Ctrl+C could not be turned back on in this window ($($_.Exception.Message)); it may not stop a running command.\" }"
+  );
+}
 
 /** Read the persisted first-run consent flag (fail-closed: absent/corrupt/wrong-shape ⇒ false). */
 export function consentAccepted(storeDir?: string): boolean {
@@ -141,13 +174,21 @@ export interface KeyLockerManagerOptions extends KeyLockerStartOptions {
  * BEFORE any host spawn — so no locker process starts for a secret op until the user has opted in.
  * (The secret-free `-Consent` dialog spawn is a separate path, not gated here.)
  */
+/** internal #329: a helper that stops again this soon after the last one is not respawned at once. */
+const RESPAWN_COOLDOWN_MS = 30_000;
+
 export class KeyLockerManager {
   private host: KeyLockerHost | null = null;
   private starting: Promise<KeyLockerHost> | null = null;
   private consenting: Promise<void> | null = null; // in-flight `-Consent` dialog (dedupes concurrent prompts)
   private inFlight = 0;        // secret ops currently running through withHost (idle-dispose never runs mid-op)
   private lastActivityMs = 0;  // clock stamp of the last withHost completion (idle-dispose dormancy timer)
+  private lastDeadHostMs = Number.NEGATIVE_INFINITY; // internal #329: when a stopped helper was last dropped
+  private respawnRefusedUntilMs = Number.NEGATIVE_INFINITY; // no new helper before this (a quick second death)
   private closed = false;      // set by close() at shutdown: no host (or consent dialog) is ever started again
+  /** internal #281: true while the live helper holds secrets that must outlive the idle window (kept
+   *  fill_once tags). Set by the wiring; idle-dispose skips a LIVE host while it says so. */
+  private idleKeepAlive: (() => boolean) | null = null;
 
   // W-3 (§2.1): the single live session tracker + ssh session-end watch this manager owns. The watch is
   // built with a snapshot seam that adapts the real Win32 process-tree bindings (or a test fake) into the
@@ -293,7 +334,7 @@ export class KeyLockerManager {
     // later title read. The anchored pane is a locker-owned utility console, so dropping profile customizations
     // is acceptable (sudo/ssh are System32/PATH exes, unaffected). A mid-session ad-hoc title change is still
     // fail-safe (`resolveTitleByHwnd` declines ⇒ the human types the credential; never a wrong-inject).
-    const psCommand = `try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new() } catch {}; $Host.UI.RawUI.WindowTitle = '${title}'`;
+    const psCommand = paneSetupCommand(title);
     const encodedCommand = Buffer.from(psCommand, "utf16le").toString("base64");
     // S-pid E1 (R3.x La): the WT host takes a separate launch path — the `-EncodedCommand` base64
     // (which interpolates the 8-byte title nonce BEFORE encoding) doubles as its unique argv marker.
@@ -400,7 +441,7 @@ export class KeyLockerManager {
   ): Promise<{ anchor: PaneAnchor; title: string }> {
     const localAppData = process.env.LOCALAPPDATA ?? join(homedir(), "AppData", "Local");
     const wtExe = join(localAppData, "Microsoft", "WindowsApps", "wt.exe");
-    if (!existsSync(wtExe)) {
+    if (!aliasExists(wtExe)) {
       throw new KeyLockerError(
         "KeyLockerWtUnavailable",
         `KeyLockerWtUnavailable: Windows Terminal (wt.exe) was not found at ${wtExe}`,
@@ -528,8 +569,25 @@ export class KeyLockerManager {
     if (this.inFlight > 0 || this.starting !== null) return false;    // an op / start is running — not idle
     if (this.host === null) return false;                            // nothing live to dispose
     if (this.now() - this.lastActivityMs < idleMs) return false;      // used within the window
+    // internal #281: kept fill_once tags live in THIS helper's memory only; disposing it would erase them a
+    // minute after the user typed them. A dead helper has already lost them, so it is disposed as before.
+    if (this.host.alive && this.idleKeepAlive?.() === true) return false;
     await this.dispose();
     return true;
+  }
+
+  /** internal #281: register what keeps a live helper from idle-dispose (the wiring's kept-tag map). */
+  setIdleKeepAlive(keepAlive: (() => boolean) | null): void {
+    this.idleKeepAlive = keepAlive;
+  }
+
+  /**
+   * internal #281: the live helper session, or null when none is running (never started, disposed, or its
+   * pipe closed). Compared by IDENTITY: a kept tag remembers the helper that holds its secret, and a different
+   * (restarted) helper means the secret is gone and the tag must be forgotten. Never starts a helper.
+   */
+  liveHost(): KeyLockerHost | null {
+    return this.host !== null && this.host.alive ? this.host : null;
   }
 
   /**
@@ -569,8 +627,25 @@ export class KeyLockerManager {
   }
 
   private async ensureHost(): Promise<KeyLockerHost> {
+    // internal #329: a helper that died on its own (killed, crashed) leaves its host closed; reusing it
+    // answered "locker disposed" to every call until the server restarted. It is dropped and the next
+    // helper started, as after an idle dispose. Its memory (kept tags included) died with it.
+    if (this.host !== null && this.host.alive === false) {
+      // The host already ended its process when the pipe closed (only while it was still our child), so it
+      // is only dropped here. A helper that stops again within RESPAWN_COOLDOWN_MS is not started at once:
+      // one that keeps crashing would otherwise make every caller spawn it (gate 2 on #959). The refusal holds
+      // for every call until the cooldown has passed, not only the call that found the dead host (agy on #959).
+      this.host = null;
+      const now = this.now();
+      if (now - this.lastDeadHostMs < RESPAWN_COOLDOWN_MS) this.respawnRefusedUntilMs = now + RESPAWN_COOLDOWN_MS;
+      this.lastDeadHostMs = now;
+    }
     if (this.host !== null) return this.host;
     if (this.starting !== null) return this.starting;
+    if (this.now() < this.respawnRefusedUntilMs) {
+      throw new KeyLockerError("KeyLockerPipeUnavailable",
+        "locker helper stopped again soon after it started; a new one starts after about 30 seconds");
+    }
     this.starting = this.startHost()
       .then((h) => { this.host = h; this.starting = null; return h; })
       .catch((e) => { this.starting = null; throw e; });

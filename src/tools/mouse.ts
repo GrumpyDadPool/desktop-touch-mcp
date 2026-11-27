@@ -24,7 +24,7 @@ import { nativeWin32 } from "../engine/native-engine.js";
 import { coercedBoolean, coercedBooleanWithDefault } from "./_coerce.js";
 import { ok } from "./_types.js";
 import type { ToolResult } from "./_types.js";
-import { failWith } from "./_errors.js";
+import { failWith, failCode } from "./_errors.js";
 import { withRichNarration, narrateParam } from "./_narration.js";
 import { makeCommitWrapper, withEnvelopeIncludeSchema } from "./_envelope.js";
 import { detectFocusLoss } from "./_focus.js";
@@ -54,6 +54,7 @@ import {
   type DispatchOutcome,
   type VisualMotionObservation,
 } from "./_input-pipeline.js";
+import type { PointNotUsed } from "../engine/page-wheel-point.js";
 import { logDispatchSink } from "./_resolve-log.js";
 import { assertCoordinateReachable } from "../engine/reachable-bounds.js";
 import { moveCursorTo } from "../engine/cursor.js";
@@ -1288,7 +1289,13 @@ export interface ScrollVerifyOutcome {
     | "wheel_overlay_intercepted"
     | "target_unreachable"
     // ADR-018 Phase 6 §2.3 — pixel-delta observation fallback
-    | "pixel_delta_observed";
+    | "pixel_delta_observed"
+    // internal #403 — the CDP road, under `status='unverifiable'`: the page's own handler took the wheel
+    // (preventDefault) and nothing on its path moved; or nothing on the path the browser hit can scroll on
+    // that axis (a closed shadow root, a page moved by transform, a frame of another site) and the
+    // document did not move either.
+    | "page_handled_wheel"
+    | "hit_path_unobservable";
   /** Axis on which silent drop / unverifiable was detected (for context). */
   axis?: "vertical" | "horizontal";
   /**
@@ -1448,6 +1455,18 @@ export function resolveScrollOutcome(
     };
   }
 
+  if (tier1 !== null && !tier1.scrolled && (tier1.reason === "page_handled_wheel" || tier1.reason === "hit_path_unobservable")) {
+    return {
+      outcome: {
+        status: "unverifiable",
+        delta: "unverifiable",
+        reason: tier1.reason,
+        axis: direction === "up" || direction === "down" ? "vertical" : "horizontal",
+      },
+      channel: dispatchChannel ?? "wheel_send_input",
+    };
+  }
+
   if (tier1 !== null && tier1.reason === "pixel_delta_observed") {
     return {
       outcome: {
@@ -1579,7 +1598,46 @@ export const scrollHandler = async ({
 
     // Phase 2: side-effect injection. Try Tier 1 (UIA) first; if dispatcher returns
     // null, fall through to the legacy nutjs SendInput path (Phase 1b lenient guard).
-    const tier1 = await dispatchScrollWheel(dest, { direction, notch: amount });
+    // internal #403 — on the CDP road the wheel goes where the caller pointed: Chromium scrolls the scroller
+    // under the wheel's point (dev/403-cdp-wheel-spike M1), and before this the point was dropped and the
+    // wheel always went to the page's centre. The dispatcher maps it onto the page and says when it could not.
+    // internal #404 — the window road takes it too: a wheel posted to a Chromium window is hit-tested inside the
+    // page at its point (dev/404-window-road-point W3), and it used to go to the page's centre or a grid point.
+    const pointFrame = dest.kind === "cdp" ? dest.frame : dest.kind === "hwnd" ? dest.hwnd : undefined;
+    const at = pointFrame !== undefined && tx !== undefined && ty !== undefined ? { screenX: tx, screenY: ty, frame: pointFrame } : undefined;
+    let windowRoadPointNotUsed: PointNotUsed | undefined;
+    const tier1 = await dispatchScrollWheel(dest, {
+      direction,
+      notch: amount,
+      ...(at !== undefined && { at }),
+      ...(at !== undefined && dest.kind === "hwnd" && { onPointNotUsed: (why: PointNotUsed | undefined) => { windowRoadPointNotUsed = why; } }),
+    });
+
+    // internal #403 / #404 — said only when the wheel was sent, elsewhere on the page than the caller's point.
+    const pointNotUsed = tier1?.pointNotUsed ?? (tier1?.pageNotVisible === undefined ? windowRoadPointNotUsed : undefined);
+    if (pointNotUsed !== undefined && tx !== undefined && ty !== undefined) {
+      // Tier 1 UIA answered: no wheel was sent, the document's own scroll position was moved (gate 2 on #982).
+      const elsewhere = dest.kind === "cdp"
+        ? "at the middle of the page"
+        : tier1?.channel === "uia"
+        ? "nowhere: the page's document was scrolled as a whole instead (UIA)"
+        : "where the page shows (its middle when that is visible)";
+      scrollWarnings.push(
+        pointNotUsed === "off"
+          ? `The point (${tx}, ${ty}) is not on the page in that window (it is over the tab strip, the address bar, a DevTools pane, a side panel, or outside the window), so the wheel was sent ${elsewhere}. To scroll one part of the page, pass x/y inside that part.`
+          : pointNotUsed === "covered"
+          ? `The point (${tx}, ${ty}) is covered by another window, so the wheel was sent ${elsewhere}. To scroll that part, bring the window forward first (focus_window), or pass x/y on a part of the page that shows.`
+          : dest.kind !== "cdp"
+          ? `The point (${tx}, ${ty}) could not be checked (Windows did not say what is at that point), so the wheel was sent ${elsewhere}. To scroll a particular element, scroll({ action: "to_element" }) or scroll({ action: "smart" }) reach it through the page.`
+          : `The point (${tx}, ${ty}) could not be placed on the page (the page area could not be read, or the page is pinch-zoomed or shown in device emulation), so the wheel was sent ${elsewhere}. To scroll a particular element, scroll({ action: "to_element" }) or scroll({ action: "smart" }) reach it through the page.`,
+      );
+    }
+
+    // ADR-040 PR ② (internal #396) — a Chromium window whose page is visible nowhere: posting would have
+    // scrolled the window in front, so nothing was posted. Say so, and give the road on (invariant 8).
+    if (tier1?.pageNotVisible !== undefined) {
+      return pageNotVisibleScrollFailure(tier1.pageNotVisible, direction, amount, scrollWarnings);
+    }
 
     if (tier1 === null) {
       // ADR-018 Phase 3 — when destination resolved to a CDP tab but Tier 2
@@ -1597,7 +1655,7 @@ export const scrollHandler = async ({
           new Error("ScrollNotDelivered"),
           "scroll",
           {
-            hint: "CDP wheel dispatch or scroll observation returned no delta — Tier 4 SendInput suppressed for resolved CDP destinations",
+            hint: "Nothing was sent: the page could not be read through CDP, or the CDP wheel could not be dispatched (internal #403). Tier 4 SendInput is suppressed for resolved CDP destinations.",
             direction,
             ...(scrollWarnings.length > 0 && { hints: { warnings: scrollWarnings } }),
             verifyDelivery: {
@@ -1856,6 +1914,27 @@ export const scrollHandler = async ({
     // override the TMOL signal. The Tier 1 UIA / Tier 2 CDP success paths
     // (`tier1.scrolled === true`) are unaffected — they retain the existing
     // `evaluateScrollDelivery`-driven `outcome.status` flow below.
+    // internal #403 — the CDP wheel was sent at the point, and a scroller on the path the browser hit could
+    // still move that way, but none did.
+    if (tier1 !== null && tier1.channel === "cdp" && tier1.scrolled === false && tier1.sentNotMoved !== undefined) {
+      return failWith(
+        new Error("ScrollNotDelivered"),
+        "scroll",
+        {
+          hint: tier1.sentNotMoved === "room_not_moved"
+            ? "The wheel was sent to the page, and the part under the point could still scroll that way, but nothing moved (internal #403)."
+            : "The wheel was sent to the page, but what it landed on could not be read, and the page itself did not move (internal #403).",
+          direction,
+          ...(scrollWarnings.length > 0 && { hints: { warnings: scrollWarnings } }),
+          verifyDelivery: {
+            status: "not_delivered" as const,
+            channel: "cdp" as const,
+            reason: "target_unreachable" as const,
+          },
+        },
+      );
+    }
+
     if (
       tier1 !== null &&
       tier1.scrolled === false &&
@@ -1907,6 +1986,28 @@ export const scrollHandler = async ({
     // the caller is left holding "something repainted" and no next step —
     // strictly less useful than the error it replaced, which was not the point
     // of the change. Rides the advisory channel instead.
+    // internal #403 — the CDP road's honest answers, each with the road on.
+    if (outcome.status === "unverifiable" && outcome.reason === "page_handled_wheel") {
+      scrollWarnings.push(
+        "The page handled the wheel itself (its script cancelled the browser's scrolling), and nothing it could " +
+          "scroll moved, so whether it moved its view could not be seen. Check with a screenshot or browser_eval; " +
+          "to bring an element into view without the wheel, use scroll({action:'to_element'}) or scroll({action:'smart'}).",
+      );
+    }
+    if (outcome.status === "unverifiable" && outcome.reason === "hit_path_unobservable") {
+      scrollWarnings.push(
+        "The wheel was sent, but nothing that can scroll was found where it landed (an embedded frame from " +
+          "another site, a component that hides its insides, or a page that moves its content itself), and the " +
+          "page itself did not move. Check with a screenshot; to reach an element, use scroll({action:'to_element'}) " +
+          "or scroll({action:'smart'}).",
+      );
+    }
+    if (outcome.status === "delivered" && tier1?.atEnd === true) {
+      scrollWarnings.push(
+        `Nothing moved: what is under the point is already at its end in the ${direction} direction.`,
+      );
+    }
+
     if (outcome.status === "unverifiable" && outcome.reason === "pixel_delta_observed") {
       scrollWarnings.push(
         "The view under the pointer repainted, but no scrollbar could confirm a scroll — " +
@@ -2129,3 +2230,54 @@ export function registerMouseTools(server: McpServer): void {
   // (memory: feedback_disable_via_entry_block.md)
 }
 
+
+/**
+ * ADR-040 PR ② (internal #396) — the refusal for a wheel to a Chromium window whose page is not visible:
+ * what was not shown, the road tried, and the next calls with their values (ADR-040 invariant 8).
+ * Exported for tests.
+ */
+export function pageNotVisibleScrollFailure(
+  page: { frame: bigint; why: "covered" | "minimized" | "cloaked" | "no_page_window" },
+  direction: "up" | "down" | "left" | "right",
+  amount: number,
+  warnings: string[] = [],
+): ToolResult {
+  const hwnd = String(page.frame);
+  // The same direction and about the same distance (100 css px a notch) as the wheel asked for.
+  const px = 100 * amount;
+  const [dx, dy] = direction === "up" ? [0, -px] : direction === "down" ? [0, px] : direction === "left" ? [-px, 0] : [px, 0];
+  const retry = `scroll({ action: "raw", hwnd: "${hwnd}", direction: "${direction}", amount: ${amount} })`;
+  const what = page.why === "minimized"
+    ? "the window is minimized"
+    : page.why === "cloaked"
+      ? "the window is on another virtual desktop"
+      : page.why === "no_page_window"
+        // Only the centre was asked: the frame has no page window, and another window is there (win2 W14 on #971).
+        ? "it draws no page window, and another window covers its centre"
+        : "other windows cover every point of its page that was tried";
+  // browser_open is the tool that connects and lists tabs (browser_connect was its old name); tabId is a
+  // placeholder the caller fills from that listing (agy on #969).
+  const byScript = `If this browser is open over CDP (browser_open lists its tabs), browser_eval({ action: "js", tabId: "<its tabId from browser_open>", expression: "window.scrollBy(${dx}, ${dy})" }) scrolls the page without moving any window.`;
+  const suggest = page.why === "cloaked"
+    ? [
+      "Bringing the window here would switch the user's desktop: ask the user to switch to it or move the window here, then retry: " + retry + ".",
+      byScript,
+    ]
+    : [
+      // By hwnd: exactly this window; a title can name another window that shows the same one (internal #401).
+      `Bring the window forward, then retry: focus_window({ hwnd: "${hwnd}" }), then ${retry}. This moves the window in front of the others.`,
+      byScript,
+    ];
+  return failCode(
+    "ScrollNotDelivered",
+    `scroll: Nothing was scrolled: the browser window's page is not visible (hwnd ${hwnd}: ${what}). A wheel posted to it goes to the window under its point, which would have scrolled the window in front.`,
+    {
+      suggest,
+      context: {
+        hwnd, why: page.why, direction,
+        verifyDelivery: { status: "not_delivered", channel: "postmessage", reason: "target_unreachable" },
+        ...(warnings.length > 0 && { hints: { warnings } }),
+      },
+    },
+  );
+}

@@ -163,10 +163,11 @@ Every action tool (`mouse_click`, `keyboard(action='press')`, `click_element`, �
 
 | Field | Meaning |
 |---|---|
-| `focusedWindow` | Foreground window title after the action |
+| `focusedWindow` | Foreground window title after the action. When a modal dialog (one that disabled its owner, or a standard dialog with no owner in the window list, such as a message box) was in front before or right after a successful action, the read waits about 120 ms at most for another window to come to the front: the window left in front after a dialog the action closed, or the dialog itself, after the wait, when it stays open. `null` with `focusedWindowUnread` when no listed window is in front |
+| `focusedWindowUnread` | Present only when `focusedWindow` is `null`: `foreground_not_listed` (no window in front, or one the window list leaves out: untitled, such as the desktop after Win+D or the taskbar, invisible, tiny, or the key locker) or `foreground_unreadable` (the read failed) |
 | `focusedElement` | UIA focused element: control type, `automationId`, and `hasValuePattern` — whether UIA exposes a value on it, an empty one included (unlike `browser_form`'s `hasValue`, which means a non-empty value). `value` and `name` are returned **only when this call named the window the focus ended up in** — by the window handle in any spelling the resolver accepts (`"4242"`, `"0x1092"`, zero-padded, spaced), or by the title argument THAT TOOL declares (`windowTitle`, and `title` for `focus_window` / `window_dock`) contained in that window's title; `"@active"` names nothing here, and neither do the window arguments of a call whose target came from elsewhere — `terminal`'s `paneId`, which the handler prefers, or a `fixId` the handler adopts. The focused element is otherwise whatever holds keyboard focus when the tool returns, which need not be what the tool acted on: `clipboard`, `notification_show` and a coordinate `mouse_click` were each measured carrying the whole value of a field they never touched. `name` rides with `value` because the advisory never reads it, while `type`, `hasValuePattern` and `automationId` always come back — withholding those would kill the success-path advisory. Naming the window narrows whose field, not what is in it — an acted-on field still comes back in full (UIA caps it at 4,096), CSS-masked ones in cleartext. `DESKTOP_TOUCH_POST_FOCUSED_VALUE` is gone; it was the way back to carrying the value everywhere. `null` when UIA is unavailable |
 | `windowChanged` | Whether the foreground window changed between before and after |
-| `elapsedMs` | Wall-clock duration of the action |
+| `elapsedMs` | Wall-clock duration of the action, including the wait after a modal dialog (above) |
 | `hints.focusedElementWindowUnconfirmed` | **The road that left the reported element unconfirmed as belonging to a window this call named** — the same five words `postValueWithheld` uses, present on every such response, including one whose element has no value at all (where `postValueWithheld` is silent). It says *unconfirmed*, not *elsewhere*: `call_named_no_window` is the caller's to act on (name the window next time), while `could_not_verify_the_window` and `foreground_moved_during_read` mean the server could not tie the element to any window at all. The row is always whatever held keyboard focus when the tool returned, which is not always what the call acted on: measured with the window as witness, a coordinate click on a control that takes focus reports it exactly, and a click on a label or on the background reports the *previously* focused element, `type` included. This hint is the only thing that separates the two, because the read that would answer "what is under the point" is unusable where it matters — a vendor overlay covering the work area answers "desktop" for every point inside its rectangle |
 | `hints.postValueWithheld` | **Why `focusedElement.value` is not there** — present only when it was withheld from a field that had one, absent on every call that carries its value. `call_named_no_window` (the call named none: `clipboard`, `notification_show`, a coordinate `mouse_click`, `"@active"`), `not_the_window_you_named` (a window was named and focus ended in another — including the modal-dialog road, where the resolver prefers a blocked owner's popup), `target_came_from_elsewhere` (a selector the handler prefers decided the target: `terminal`'s `paneId`, `scroll`'s `selector` / `target`, an adopted `fixId`), `foreground_moved_during_read` (the foreground changed identity while the element was being read), `could_not_verify_the_window` (the server could not tell where focus was — the enumeration answered nothing, or the process identity was unreadable, which on Windows means a service/system-account process or one that has already exited; measured, every window on a normal desktop answers). An empty field says the same thing a full one does: the reason answers the rule, not the contents |
 | `rich` | **Opt-in** — present only when the caller passed `narrate:"rich"`. UIA diff block |
@@ -237,7 +238,7 @@ screenshot. On `ok:false` read `reason` and follow the recovery path:
 | `reason` | Recovery |
 |---|---|
 | `lease_expired` / `lease_generation_mismatch` / `lease_digest_mismatch` / `entity_not_found` | re-call `desktop_discover` |
-| `modal_blocking` | `response.blockingElement` names the blocker. `role: "dialog"`: a separate dialog window has disabled the target's window (read from the OS at the moment of the act, not from the discover snapshot) — `desktop_discover` with `target.hwnd = blockingElement.hwnd`, answer it, then retry. Any other role: a window the discover snapshot holds (a UIA `Window`), used only when the OS could not say — `desktop_discover` with `target.hwnd = blockingElement.hwnd` when `hwnd` is present, otherwise `click_element(name=…)`; then re-discover the original target and act on the new lease (the refusal came from that snapshot, so the same lease is refused again) |
+| `modal_blocking` | `response.blockingElement` names the blocker. `role: "dialog"`: a separate dialog window has disabled the target's window (read from the OS at the moment of the act, not from the discover snapshot) — `desktop_discover` with `target.hwnd = blockingElement.hwnd`, answer it, then retry. Any other role: a window the discover snapshot holds (a UIA `Window`), used only when the OS could not say — `desktop_discover` with `target.hwnd = blockingElement.hwnd` when `hwnd` is present, otherwise `click_element(name=…)`; then re-discover the original target and act on the new lease (the refusal came from that snapshot, so the same lease is refused again). With no `blockingElement` and `response.detail` naming a dialog in a browser page, the element is behind that dialog and nothing was clicked; `detail` lists what the dialog offers: answer it with one of those (`desktop_discover` lists them) or Escape, then re-call `desktop_discover` |
 | `entity_outside_viewport` | `scroll(action='to_element' | 'raw')` then re-call `desktop_discover` (re-discover instead when the window itself moved or closed) |
 | `origin_window_not_visible` | the element's window is minimised / hidden → `focus_window(windowTitle)` to restore it, then re-call `desktop_discover` |
 | `coordinate_outside_reachable_bounds` | the element is off the primary monitor, which coordinate-based mouse input cannot reach yet → move its window to the primary monitor and re-call `desktop_discover`, or use `click_element` (UIA invoke, cursor-free; not on a list, tree or grid item, whose Invoke opens, runs or edits it). `browser_click` is refused by the same guard — it clicks through the OS cursor |
@@ -625,7 +626,10 @@ against formula-only assistants that cannot execute VBA.
 - `action='run_vba'` writes a `Sub` into a managed Trusted Location
   (`%LOCALAPPDATA%\desktop-touch-mcp\trusted-vba`), opens it, and `Application.Run`s
   the macro. `macroName` must appear as `Sub <name>(…)` in `code` (else
-  `VbaMacroNotFound`).
+  `VbaMacroNotFound`). A runtime error in the macro fails the call with its VBA error
+  number and text. A hidden run still running after `timeoutSeconds` (default 30) has its
+  Excel ended and fails the call: a compile error, a MsgBox, `End` or an endless loop
+  would otherwise never return. A visible run is timed only when `timeoutSeconds` is given.
 - `action='check_access_vbom'` is a read-only preflight returning
   `{ trusted, lockedByPolicy, scope }` — run it first so the remediation hint
   pre-empts an opaque COM failure inside `run_vba`.
@@ -667,11 +671,25 @@ pre-existing terminal is never autofilled.
   `ssh` run inside another `ssh` session, or a login you do not want saved. The user types
   the secret into the locker's dialog (which shows the assistant's `reason`), it is typed
   once into that `launch_console` pane's current password prompt, and it is forgotten.
-  It types only while an `ssh` / `sudo` runs in that pane with the console not echoing input,
+  It types only while the pane's console is not selecting text (Mark, or a mouse selection: `console_selecting`),
+  and while an `ssh` / `sudo` runs in front in that pane (a process there is waiting for it; one
+  started in the background is declined as `other_reader`, unless a script opened its process handle itself)
+  with the console not echoing input,
   and only if the pane shows the same prompt after the dialog closes. The prompt check reads the English
   `password` prompt forms and ssh's key-unlock prompt (`Enter passphrase for key …:`); a
   Japanese prompt is declined for now.
-- `action='list'` shows saved bindings (metadata only). `action='forget'` deletes a
+  With `tag` (letters, digits, `.` `_` `-`, up to 32; at most 8 per pane) the typed secret is
+  instead kept in the locker's memory for that pane until the pane closes; a later `fill_once`
+  with the same tag shows the user a one-click **Fill / Cancel** (with the tag and the `reason`)
+  instead of the typing dialog, and every check above still runs. Its **Don't ask again** box (off by default)
+  makes later fills of that tag in that pane skip the confirm at a prompt with the same text (the prompt's rows and the row above them)
+  (`tagAlways:true` in the reply, `paneTagsNoConfirm` in `list`); it is recorded only when that fill goes in.
+  Other tags and other prompt text still ask, and a retype or `forget_tag` ends it. A remote prompt that copies
+  the text exactly is not caught. `retype:true` types it again;
+  `action='forget_tag'` (`paneId`, `tag`) erases it. A kept secret is never written to disk.
+  The locker's password and confirm windows close by themselves within about 3 minutes (inside the server's
+  wait); `fill_once` then answers `dialog_timeout`, and `save` answers `captured:false` with `timedOut:true`.
+- `action='list'` shows saved bindings (metadata only) and `paneTags`, the kept tag names per pane. `action='forget'` deletes a
   binding and its secret. `action='set_policy'` toggles per-binding autofill
   confirmation (every autofill asks by default). `action='status'` reports whether the
   locker is enabled and the binding count.
@@ -766,13 +784,13 @@ All three actions share the dispatcher's `withPostState` wrap, so guards run and
 > **Caveat — React / Vue / Svelte controlled inputs:** Setting `element.value = ...` via `browser_eval(action:'js')` does **not** update the framework's internal state. Use `browser_fill(selector, value)` instead — it uses the native prototype setter + `InputEvent` which does trigger React/Vue/Svelte state updates.
 
 #### `browser_overview`
-Enumerates interactive elements with `clickAt` coords — the browser analogue of `screenshot(detail="text")`. Each element includes `viewportPosition` (`'in-view'|'above'|'below'|'left'|'right'`) — use it to decide whether `scroll(action='to_element')` is needed before clicking.
+Enumerates interactive elements with `clickAt` coords — the browser analogue of `screenshot(detail="text")`. `scope` lists within every element it matches; a scope that matches nothing answers `ScopeNotFound` rather than listing the whole page. Each element includes `viewportPosition` (`'in-view'|'above'|'below'|'left'|'right'`) — use it to decide whether `scroll(action='to_element')` is needed before clicking.
 Also **ARIA-aware**: surfaces `role=switch` / `checkbox` / `radio` / `tab` / `menuitem` / `option` custom controls with a `state` block carrying `checked` / `pressed` / `selected` / `expanded` derived from the matching `aria-*` attributes. Use this when a page (Radix / shadcn / MUI / Headless UI / GitHub) renders toggles as ARIA buttons instead of native `<input>`.
 
 **Form-state verification (preferred over screenshot for button/toggle state):** Call this after form submission to check button, checkbox, and ARIA toggle states — structured JSON, no image tokens. For inputs, `text` is the field's name — from `aria-labelledby`, `aria-label`, its `<label>`, `title`, then `placeholder` — and never what is typed in it; read values with `browser_form`, which withholds the value of a field the page masks (a password).
 
 #### `browser_fill`
-Fill a React/Vue/Svelte controlled input via CDP without breaking framework state. Uses native prototype setter + `InputEvent` dispatch (not `execCommand`). Obtain `selector` from `browser_form` / `browser_overview` / `browser_locate` first. `actual` in the response reflects what the element's `value` property reads after fill — verify it matches. For a field the page masks (a password), neither the value passed nor the one read back is echoed (`valueWithheld: "masked"`); the comparison is still made, in the page. Does not work on `contenteditable` rich-text editors.
+Fill a React/Vue/Svelte controlled input via CDP without breaking framework state. Uses native prototype setter + `InputEvent` dispatch (not `execCommand`). Obtain `selector` from `browser_form` / `browser_overview` / `browser_locate` first. `actual` in the response reflects what the element's `value` property reads after fill — verify it matches. For a field the page masks (a password), neither the value passed nor the one read back is echoed (`valueWithheld: "masked"`); the comparison is still made, in the page. Either road also writes a `contenteditable` region; an element that holds no value and no editable text (a `div` widget's box) is refused rather than reported filled. A native `<select>` (either road) takes the option whose value is `value`, else the one option showing that text (`chose` names it); a value no option has, an ambiguous one, a disabled or multiple-choice select, or one a widget stands in for is refused untouched. A read-only `<input>` of a choice widget (Ant Design's Select, Vuetify's `v-select`) is not typed into on either road: the answer points at pressing the widget and its option. Like a person, neither road types into a field (or a `<select>`) that is disabled, a native control not shown, in a part of the page marked `inert`, or outside an open modal dialog: it is refused unwritten, before it is focused or, if its focus handler opened a modal dialog, once focused (`BrowserNoActionableTarget`; for inert and the modal, `context.focusAt` names where focus is, a field by its name). A modal dialog or an inert part inside a closed shadow root is not seen, nor which of several is on top when focus is in none of them: a field there is written as before. A focus handler that opens a modal dialog later (a microtask, a framework update) or only on a second focus is seen by the selector road, which focuses in each of its two evaluates, not by the by-axis road, which focuses once.
 
 #### `browser_form`
 Inspect every form field (`input` / `select` / `textarea` / `button`) inside a CSS-selector container and return each field's name, type, id, current value (withheld for a field the page masks, such as a password — `value: null`, `valueWithheld: "masked"`, and `hasValue` says whether it holds one), hint text, disabled / readOnly state, and resolved label (via `for[id]` → ancestor `<label>` → `aria-labelledby` → `aria-label`). Call this *before* `browser_fill` to discover exact selectors and avoid targeting the wrong input (e.g. a global search bar). `type=hidden` fields are excluded unless `includeHidden:true`.
@@ -783,10 +801,10 @@ One CDP call that scans the well-known places SPAs stash their hydration payload
 Use this *before* `action:'js'` / `action:'dom'` on SPA pages where the HTML is sparse but the state is rich. Override with `selectors:['script#my-data', 'window:__MY_KEY__']`.
 
 #### `browser_navigate`
-`Page.navigate` (CDP). Only `http://` / `https://` are accepted (`javascript:` / `file:` rejected). `waitForLoad:true` (default) blocks until `document.readyState === "complete"` and returns `{title, url, readyState, elapsedMs}`. On timeout the call stays `ok:true` with `hints.warnings:["NavigateTimeout"]` so callers can continue.
+`Page.navigate` (CDP). Only `http://` / `https://` are accepted (`javascript:` / `file:` rejected). `waitForLoad:true` (default) blocks until `document.readyState === "complete"` and returns `{title, url, readyState, elapsedMs}`. On timeout the call stays `ok:true` with `hints.warnings:["NavigateTimeout"]` so callers can continue. When the page did not answer by then (a script holding it), the warnings add `"PageNotAnswering"`, and the title and URL come from the browser's tab list, with the last readyState the page gave (`loading` if it gave none).
 
 #### `browser_search`
-Grep the DOM by text / regex / role / ariaLabel / CSS selector with confidence ranking. `scope` limits the search; `offset` / `maxResults` paginate.
+Grep the DOM by text / regex / role / ariaLabel / CSS selector with confidence ranking. `role` and `ariaLabel` match the role and accessible name the browser computes (a checkbox named by its `<label>`, a name from `aria-labelledby`), added to the `role` and `aria-label` attributes they matched before; `browser_click` prefers what the browser computes. `text` and `regex` leave out a script's or style's source, a noscript's content while scripts run, a template's and `<head>`'s (`scope:'head'` with `visibleOnly:false` reaches the title), and hidden text follows `visibleOnly`; read a page's embedded JSON with `browser_eval(action:'appState')`. `scope` limits the search to every element it matches (`"#s1, #s2"` searches both); `offset` / `maxResults` paginate.
 
 **Response annotations shared by the DOM-touching tools**
 (`browser_eval` (any action) / `browser_locate` / `browser_overview`)
@@ -889,7 +907,8 @@ Unified scroll dispatcher that handles the cases where `scroll(action='to_elemen
 | Virtualised list (TanStack, React Virtualized) | TanStack API → `data-index` DOM → proportional bisect (≤6 iterations) |
 | Nested scroll containers | Walks ancestor chain (CDP or UIA), scrolls outer → inner |
 | Sticky header occlusion | Detects fixed/sticky header overlap, compensates `scrollTop` |
-| `overflow:hidden` ancestor | Returns `OverflowHiddenAncestor` error; `expandHidden:true` unlocks |
+| `overflow:hidden` ancestor | Returns `OverflowHiddenAncestor` error; `expandHidden:true` scrolls inside it anyway, without changing the page's CSS |
+| Ancestor that cuts the target off (`overflow:clip`, `clip-path`, `contain:paint`, or a box not scrolled far enough) | Returns `TargetClipped` instead of `in-view` when the target is inside the window but none of it is on screen (the browser's IntersectionObserver decides) |
 | No CDP/UIA (image-only) | Win32 `GetScrollInfo` + scrollbar-strip pixel sampling + dHash binary-search |
 
 **Scroll verification:** `verifyWithHash:true` (auto-enabled for image path) computes a 64-bit perceptual hash before and after each attempt — if Hamming distance < 5, the page didn't move (virtual scroll boundary or swallowed input). Reported as `scrolled:false`.

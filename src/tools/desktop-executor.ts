@@ -22,6 +22,7 @@
 import type { UiEntity, ExecutorKind, ExecutorOutcome } from "../engine/world-graph/types.js";
 import { logResolve, logDispatchSink } from "./_resolve-log.js";
 import { EMOJI_VARIATION_BASES, EMOJI_ZWJ_SEQUENCES } from "./_emoji-variation-bases.js";
+import { wtIsInFront } from "./_wt-terminal-checks.js";
 import { askToTakeForeground, foregroundDescription, callWasCancelled, ASK_TIMEOUT_MS, ASK_TEXT_SHOWN_MAX, ASK_TITLE_SHOWN_MAX, ASK_DESCRIPTION_SHOWN_MAX, type ForegroundRefusal } from "./_ask-user.js";
 import { offDesktopTarget } from "./_off-desktop.js";
 import type { TouchAction } from "../engine/world-graph/guarded-touch.js";
@@ -54,7 +55,7 @@ import {
   VALUE_CHANGED_THEN_FAILED,
   ELEMENT_AMBIGUOUS,
 } from "../engine/aim.js";
-import { COLLECTION_ITEM_CONTROL_TYPES } from "../engine/collection-item.js";
+import { isCollectionItemControlType } from "../engine/collection-item.js";
 import type { TargetSpec } from "../engine/world-graph/session-registry.js";
 import type { AdvertisedExecutorKind } from "../capabilities/registry.js";
 import {
@@ -138,7 +139,14 @@ export interface ExecutorDeps {
    * (or a test double) that ignores it still satisfies the interface.
    */
   /** Resolves with how the focus was moved to the element before the press, when the backend says (internal #216). */
-  uiaClick(windowTitle: string, name?: string, automationId?: string, hwnd?: bigint): Promise<{ focusedBy?: string } | void>;
+  /** `focusedTextField`: internal #324 — a text field with no Invoke had the focus moved into it instead. */
+  /**
+   * `controlType`: internal #233 PR4 — the UIA control type discover read for the entity, so the lookup
+   * by name does not take another element whose name contains the same text (a label beside the
+   * button it names). Both roads match it as the reads report it (`actions.rs::matches_with_ct`, the
+   * PowerShell script's `ControlType.ProgrammaticName`). Absent for an entity no UIA read described.
+   */
+  uiaClick(windowTitle: string, name?: string, automationId?: string, hwnd?: bigint, controlType?: string): Promise<{ focusedBy?: string; focusedTextField?: true } | void>;
   /**
    * internal #233 — UIA SelectionItemPattern: select a collection item (ListItem, DataItem, TreeItem)
    * where a click lands on one, instead of `uiaClick`'s Invoke, which acts as a double-click on these
@@ -150,8 +158,19 @@ export interface ExecutorDeps {
   uiaSelect(windowTitle: string, name?: string, automationId?: string, controlType?: string, hwnd?: bigint): Promise<{ focusedBy?: string; selected?: boolean; notified?: boolean } | void>;
   /** UIA ValuePattern: type text into a textbox. `hwnd` as in {@link ExecutorDeps.uiaClick}. */
   uiaSetValue(windowTitle: string, value: string, name?: string, automationId?: string, hwnd?: bigint, address?: ValueWriteAddress): Promise<{ focusedBy?: string } | void>;
-  /** CDP: click a DOM element by CSS selector. */
-  cdpClick(selector: string, tabId?: string): Promise<void>;
+  /**
+   * CDP: click a DOM element by CSS selector. The press is sent to the tab by CDP (internal #415), so no window is
+   * raised and a window in front cannot take it. Only when CDP could not send the press at all does it fall back
+   * to browser_click's OS click (`osClickAndVerify`), which brings the browser forward and is refused when
+   * something else would take the click. Resolves which press went out, the delivery hint, and how many page tabs
+   * appeared (null when they could not be counted); these go to the route row, not to the act's answer.
+   */
+  cdpClick(selector: string, tabId?: string): Promise<{
+    via?: "cdp_dispatch" | "os_click";
+    verifyDelivery?: { status: string; reason?: string };
+    openedTabs?: number | null;
+    pressedAt?: "element" | "label" | "skin" | "replacement";
+  } | void>;
   /** CDP: fill a text input by CSS selector.
    * Uses the port the tab was listed on (`portForTab`, llm22 F13). */
   cdpFill(selector: string, value: string, tabId?: string): Promise<void>;
@@ -453,16 +472,10 @@ export async function pasteIntoTerminalThroughForeground(hwnd: bigint, text: str
    * Enter arrive as the user's next message (win2 measured exactly that, #764 P1-2). A terminal in
    * another window, or a client in another app, is not in front.
    */
-  const isInFront = (): boolean => {
-    // Fails closed, as every other check here does: a foreground that cannot be read (no native
-    // binding, or none during a focus change) counts as this terminal (gate 2 on #764).
-    try {
-      const fg = getForegroundHwnd();
-      return fg === null || fg === hwnd || getWindowRoot(fg) === hwnd;
-    } catch {
-      return true;
-    }
-  };
+  // Fails closed, as every other check here does: a foreground that cannot be read (no native
+  // binding, or none during a focus change) counts as this terminal (gate 2 on #764). The rule is
+  // shared with `terminal` (internal #286).
+  const isInFront = (): boolean => wtIsInFront(hwnd, { getForegroundHwnd, getWindowRoot });
   const refuseInFront = (): never => {
     throw new TerminalForegroundRefusal(
       "Nothing was typed: this terminal is the window in front, where the user is working. If the client " +
@@ -2156,12 +2169,6 @@ async function keyboardRung(
     : { kind: "keyboard", landing: { confirmed: false, why: verdict.why, referenceFrom: verdict.referenceFrom } };
 }
 
-/**
- * Whether the host's visible page text is still exactly what it was before the post, after reading it
- * up to six times 200 ms apart (win2 read Word's body back in 85–250 ms; a slow Word may still be
- * typing). `false` as soon as one read differs, and when no read after the post succeeded — an
- * unreadable page is not evidence that nothing changed.
- */
 /** `p`, or `undefined` once `ms` have passed. The work behind `p` is not cancelled. */
 function withinMs<T>(p: Promise<T>, ms: number): Promise<T | undefined> {
   return new Promise((resolve) => {
@@ -2170,6 +2177,19 @@ function withinMs<T>(p: Promise<T>, ms: number): Promise<T | undefined> {
   });
 }
 
+/**
+ * Whether the host's visible page text is still exactly what it was before the post, after reading it
+ * up to six times 200 ms apart (win2 read Word's body back in 85–250 ms; a slow Word may still be
+ * typing). `false` as soon as one read differs, and when no read after the post saw anything — an
+ * unreadable page is not evidence that nothing changed.
+ *
+ * internal #237: an empty read (`""`, every visible body empty — see `joinHostTexts`) where the text
+ * before was not empty is a read that saw nothing, and is read again; if every read is like that, the
+ * check ends unread (`false`). Before #237 such a read counted as "changed" and passed at once. On a
+ * blank document ("" before) an empty read is the page as it is, and counts. Not closed: a before-read
+ * caught mid-scroll also reads "" and cannot be told from a blank document, so after it any non-empty
+ * read counts as a change (gate 2 on #921); and see `joinHostTexts` for a multi-page shape.
+ */
 async function hostTextUnchanged(d: ExecutorDeps, root: bigint, before: string): Promise<boolean> {
   let readOnce = false;
   // A deadline over the whole check, so a slow or failing read cannot hold the act (gate 2).
@@ -2180,6 +2200,10 @@ async function hostTextUnchanged(d: ExecutorDeps, root: bigint, before: string):
     // timeout shortens (PR codex). A read cut short counts as unread.
     const after = await withinMs(d.readHostText!(root), Math.max(0, deadline - Date.now()));
     if (after === undefined) continue;
+    // internal #237 (win2 W1/W2): right after a type, the read can catch the Edit of the page the view
+    // was on before it scrolled, whose visible range is empty. A read that saw no text where there was
+    // text is not a change: read again.
+    if (after === "" && before !== "") continue;
     readOnce = true;
     if (after !== before) return false;
   }
@@ -2728,6 +2752,13 @@ function adr029Refusal(err: unknown): string | undefined {
   if (!(err instanceof Error)) return undefined;
   if (err.name === "CoordinateOutsideReachableBounds") return "coordinate_outside_reachable_bounds";
   if (err.name === "CursorPlacementBlocked") return "cursor_placement_blocked";
+  // internal #415 — the CDP click's refusals (`cdpClickRefusal`). Without these the decoy round ended on the
+  // `act.aim` row, which reads as "nothing ran" though the act reached the cdp_click rung and refused there (win2).
+  if (err.name === "AimOccludedError") return "aim_occluded";
+  if (err.name === "AimedRouteFailedError") return "aim_route_failed";
+  if (err.name === "AimBlockedByExcludedWindowError") return "aim_blocked_by_excluded_window";
+  // internal #418 — a dialog inside the page blocks the element (win2: the refusal wrote no row).
+  if (err.name === "ModalBlockingError") return "modal_blocking";
   return undefined;
 }
 
@@ -3055,12 +3086,14 @@ export function createDesktopExecutor(
           // on the write side — engine work, its own PR, designed in the map.
           //
           // WHAT TODAY'S DISCOVER CANNOT PRODUCE is written here so a reader does not price these
-          // rows wrong: an entity on this road with NO name. The UIA lane drops nameless elements
-          // (`uia-provider.ts:117`, `.filter((el) => el.isEnabled && el.name)`), the merge keeps
+          // rows wrong: an entity on this road with NO name AND no AutomationId. The UIA lane drops a
+          // nameless element unless it is a ValuePattern Edit with an AutomationId unique in its read,
+          // which it lists under the text beside it (`inferLabelsFromLayout`, internal #293) — and
+          // that one carries `name: ""` with its id, so it is addressed by the id. The merge keeps
           // `locator.uia.name` whenever a UIA candidate is in the group (`resolver.ts:91`), and the
-          // executor falls back to `entity.label` above. So `"nothing"` on the element axis is a
-          // total function's last branch, not a case a shipped call reaches today — and the reason
-          // it is written at all is that the producer is one filter away from being able to.
+          // executor falls back to `entity.label` only when that name is absent. So `"nothing"` on
+          // the element axis is a total function's last branch, not a case a shipped call reaches
+          // today — and the reason it is written at all is that the producer is one filter away.
           //
           // WHAT SHUTS THAT DOOR IS A CONVENTION, NOT A TYPE (win2's read of the chain, 2026-09-16,
           // pinned in their own tree): `"uia"` is in `entity.sources` exactly when a candidate with
@@ -3313,14 +3346,23 @@ export function createDesktopExecutor(
       // A tree item, and an item with no SelectionItemPattern, leave the UIA road for the mouse road at the
       // end (`SingleClickNeeded`): a real single click is the select being imitated. Every other failure
       // of the select is refused, and nothing is pressed.
-      if (action === "click" && entity.controlType !== undefined && (COLLECTION_ITEM_CONTROL_TYPES as readonly string[]).includes(entity.controlType)) {
+      if (action === "click" && isCollectionItemControlType(entity.controlType)) {
         const selected = await selectCollectionItem(d, entity, winTitle, name, automationId, aimHwnd, addressed);
         if (!(selected instanceof SingleClickNeeded)) return selected;
         singleClick = selected;
       }
       if (singleClick === undefined) try {
-        const pressed = await d.uiaClick(winTitle, name, automationId, aimHwnd);
-        probeRoute("uia", aimHwnd, entity, { why: "uia_invoke", focusedBy: pressed?.focusedBy ?? null, addressedBy: addressed.addressedBy, addressedElementBy: addressed.addressedElementBy, addressedWindowBy: addressed.addressedWindowBy });
+        // internal #233 PR4: the type discover read, so the lookup by name does not take another element
+        // whose name contains the same text (win2 2026-11-10, WPF with no AutomationId: a click on the
+        // Button "Save" pressed the MenuItem "Save" above it, ok:true). Left off where it could stop the
+        // click finding a present element (gate 2 on #920): when discover's read was not the native
+        // client's (the clients name some types differently), and for Edit, Document and Text, which the
+        // clients name differently and the native one by the element's state (`mod.rs::reported_control_type`).
+        const lookupType = clickLookupControlType(entity);
+        const pressed = await d.uiaClick(winTitle, name, automationId, aimHwnd, ...(lookupType !== undefined ? [lookupType] : []));
+        // internal #324 — `focusedTextField`: a text field with no Invoke had the focus moved into it, and
+        // was not pressed. A field beside `why`, not a new `why`: the road is still UI Automation's click.
+        probeRoute("uia", aimHwnd, entity, { why: "uia_invoke", focusedBy: pressed?.focusedBy ?? null, focusedTextField: pressed?.focusedTextField === true, addressedBy: addressed.addressedBy, addressedElementBy: addressed.addressedElementBy, addressedWindowBy: addressed.addressedWindowBy });
         return "uia";
       } catch (uiaErr) {
         // R3 tool-exclusion — a refusal is not a failure to route around. Every other throw
@@ -3435,6 +3477,9 @@ export function createDesktopExecutor(
         // both clients match by a case-insensitive name substring, first in tree order, within a
         // window matched by a title substring (`uia-route-failure.ts`; the native road too — gate 2
         // on this change): a disabled "Save All" earlier in the tree answers for an enabled "Save".
+        // Since internal #233 PR4 the click also filters by the control type a native read reported
+        // (`clickLookupControlType`, itself a substring of the type name), which narrows that but does
+        // not close it: a same-typed "Save All" still answers for "Save".
         // So the answer is believed only with evidence that it is about THIS element: the read and
         // the click were both native (item 16's condition), AND the OS says the element's own
         // window, or the window the entity was captured in, does not take input. An AutomationId is
@@ -3562,8 +3607,21 @@ export function createDesktopExecutor(
         probeRoute("cdp", aimHwnd, entity, { why: "cdp_fill", tabId: cdpTabId ?? null });
         return "cdp";
       }
-      await probedStep("cdp_click", aimHwnd, entity, () => d.cdpClick(cdpSelector, cdpTabId));
-      probeRoute("cdp", aimHwnd, entity, { why: "cdp_click", tabId: cdpTabId ?? null });
+      const clicked = await probedStep("cdp_click", aimHwnd, entity, () => d.cdpClick(cdpSelector, cdpTabId));
+      // internal #415 — which press went out, what the click probe saw (`delivered` / `unverifiable`), and the page
+      // tabs the click opened, recorded beside the route.
+      probeRoute("cdp", aimHwnd, entity, {
+        why: "cdp_click",
+        tabId: cdpTabId ?? null,
+        // Named fields, not a spread: the road vocabulary's parser reads every field of this row (ADR-036).
+        // Not `clickVia`: the uia_downgrade rows use that name for the UIA client that answered.
+        pressVia: clicked ? (clicked.via ?? null) : null,
+        verifyDelivery: clicked ? (clicked.verifyDelivery ?? null) : null,
+        openedTabs: clicked ? (clicked.openedTabs ?? null) : null,
+        // internal #421 — where the press went: the element, its own label, a skin of its widget, or the widget that
+        // replaces a hidden element (Select2).
+        pressedAt: clicked ? (clicked.pressedAt ?? null) : null,
+      });
       return "cdp";
     }
 
@@ -3762,19 +3820,23 @@ export function _realExecutorDepsForTest(): ExecutorDeps {
 function getSharedRealDeps(): ExecutorDeps {
   if (_realDepsCache) return _realDepsCache;
   _realDepsCache = {
-    async uiaClick(windowTitle, name, automationId, hwnd) {
+    async uiaClick(windowTitle, name, automationId, hwnd, controlType) {
       const { clickElement } = await import("../engine/uia-bridge.js");
       // ADR-036 — the bridge has taken a handle since H3 ("bypass title-based root search",
       // added for Save As and the other common dialogs), and `ui-elements.ts` has passed one
       // for every resolved window since then. What could not reach it was THIS path: the
       // interface above had nowhere to put a handle, so `desktop_act` always asked by title.
-      const r = await clickElement(windowTitle, name, automationId, undefined, hwnd !== undefined ? { hwnd } : undefined);
+      const r = await clickElement(windowTitle, name, automationId, controlType, hwnd !== undefined ? { hwnd } : undefined);
       // ADR-036 — "the window is gone" is not "UIA could not do it": see `aim.ts`.
       if (!r.ok && r.code === AIM_WINDOW_GONE) throw new AimedWindowGoneError(hwnd, r.error);
       // Which client answered, carried on the error: item 16 believes a "not found" only from the
       // native client, about an entity the native client read.
       if (!r.ok) throw Object.assign(new Error(r.error ?? "UIA click failed"), { uiaVia: r.via });
-      return r.focusedBy !== undefined ? { focusedBy: r.focusedBy } : undefined;
+      // internal #324 — the engine moved the focus into a text field with no Invoke (`actions.rs`).
+      const focusedTextField = r.code === "FocusedTextField";
+      return r.focusedBy !== undefined || focusedTextField
+        ? { ...(r.focusedBy !== undefined && { focusedBy: r.focusedBy }), ...(focusedTextField && { focusedTextField: true as const }) }
+        : undefined;
     },
 
     async uiaSelect(windowTitle, name, automationId, controlType, hwnd) {
@@ -3825,17 +3887,83 @@ function getSharedRealDeps(): ExecutorDeps {
 
     async cdpClick(selector, tabId) {
       const { getElementScreenCoords, portForTab } = await import("../engine/cdp-bridge.js");
-      const coords = await getElementScreenCoords(selector, tabId ?? null, portForTab(tabId));
+      const { resolveTabId } = await import("../engine/cdp-bridge.js");
+      // ADR-040 — one tab for the coordinates and the window they are placed on (codex on #967).
+      const tab = tabId ?? await resolveTabId(null, portForTab(tabId)).catch(() => null);
+      const port = portForTab(tabId);
+      // internal #415 — the press goes to the tab by CDP. It used to be an OS click at the element's screen point,
+      // which a window in front took while the act answered ok:true (win2, a same-title decoy); browser_click's
+      // OS road refuses that, but it has to bring the browser forward and may switch the user's tab first. CDP's
+      // press needs neither (win2's spike: delivered behind another window, in a background tab and minimized,
+      // and the user's typing was not taken).
+      const { cdpDispatchClickAndVerify } = await import("./browser.js");
+      const { CdpClickDispatchError } = await import("../engine/cdp-bridge.js");
+      try {
+        const r = await cdpDispatchClickAndVerify(selector, tab, port);
+        return {
+          via: "cdp_dispatch",
+          verifyDelivery: { status: r.status, ...(r.reason !== undefined && { reason: r.reason }) },
+          openedTabs: r.openedTabs,
+          pressedAt: r.pressedAt,
+        };
+      } catch (e) {
+        if (!(e instanceof CdpClickDispatchError)) throw e;
+        if (e.pressSent) {
+          // The press was written to an open session and an answer did not come back: the click may have happened. Typed, so the
+          // act is not answered with a coordinate click that would press a second time.
+          const err = new Error(
+            `desktop_act (cdp): the click on "${selector}" was sent and the browser stopped answering (${e.message}); ` +
+              "it may have taken effect. Look at the page before clicking again, so it is not done twice.",
+            { cause: e },
+          );
+          err.name = "AimedRouteFailedError";
+          (err as Error & { callerDetail?: string }).callerDetail = err.message;
+          throw err;
+        }
+        // CDP could not send the press at all: fall back to browser_click's OS road (below).
+      }
+
+      const coords = await getElementScreenCoords(selector, tab, port);
       if ((coords as { error?: string }).error) {
         throw new Error((coords as { error?: string }).error ?? "CDP getElementScreenCoords failed");
       }
-      // ADR-029: coordinates only become known inside this dep, so the
-      // reachability check lives here rather than in the executor core.
-      assertCoordinateReachable(coords.x, coords.y);
-      const { mouse, Button } = await import("../engine/nutjs.js");
-      const { moveCursorTo } = await import("../engine/cursor.js");
-      await moveCursorTo(coords.x, coords.y);
-      await mouse.click(Button.LEFT);
+      // The fallback is browser_click's road. `osClickAndVerify` brings the tab forward, reads the page surface
+      // again (ADR-040, including the ambiguous-pane refusal and the reachable-bounds check), refuses another
+      // window / pane / hidden tab before and right before the press, presses with the OS cursor, and reads a
+      // click probe.
+      const { aimFromCoords } = await import("../engine/page-aim.js");
+      const { osClickAndVerify, cdpClickRefusal, pressPointFor } = await import("./browser.js");
+      // internal #421 — the OS road presses the element's centre only. Covered there, the CDP road's reading says
+      // what is in front (and refuses typed); if a point elsewhere would reach the element (a visible part, its own
+      // label, a skin), the OS cursor is not aimed there: nothing is pressed.
+      let at = coords;
+      if (coords.occluded) {
+        const p = await pressPointFor(selector, tab, port);
+        // The centre itself reaches it now (an overlay left, or the scroll cleared a header): press it there, at
+        // coordinates read again, since the reading may have scrolled the page (/code-review on #1004).
+        const again = p.via === "element" && (p.how === "self" || p.how === "inside") ? await getElementScreenCoords(selector, tab, port) : null;
+        // In view too: an element taller than the viewport can be clear at a grid point while its centre is off the
+        // page area, and the OS cursor would go outside the page (/code-review on #1004).
+        if (again && !(again as { error?: string }).error && !again.occluded && again.inViewport) {
+          at = again;
+        } else {
+        const where = p.via === "element" && (p.how === "self" || p.how === "inside")
+          ? "its centre could not be confirmed clear again, in view"
+          : `it is reached only at ${p.how === "skin" ? "a layer of its widget" : p.how === "replacement" ? "the widget drawn in its place" : p.how === "host" ? "the button or link it is inside" : p.via === "label" ? "its label" : "a part of it away from its centre"}, where the OS press is not aimed`;
+        const err = new Error(
+          `desktop_act (cdp): the CDP press on "${selector}" could not be sent, and its centre is covered; ${where}. ` +
+            "Nothing was clicked. Re-call desktop_discover and try again.",
+        );
+        err.name = "AimedRouteFailedError";
+        (err as Error & { callerDetail?: string }).callerDetail = err.message;
+        throw err;
+        }
+      }
+      const r = await osClickAndVerify(at.x, at.y, selector, tab, port, undefined, false, aimFromCoords(at));
+      if ("covered" in r) {
+        throw cdpClickRefusal(r, r.at?.x ?? at.x, r.at?.y ?? at.y, { selector, tabId: tab });
+      }
+      return { via: "os_click", verifyDelivery: { status: r.status, ...(r.reason !== undefined && { reason: r.reason }) } };
     },
 
     async cdpFill(selector, value, tabId) {
@@ -4096,8 +4224,7 @@ function getSharedRealDeps(): ExecutorDeps {
         // Native only: the PowerShell road never reads the page text (gate 2). The caller bounds the
         // wait; the timeout here binds only the PowerShell road, which nativeOnly does not take.
         const r = await getUiElements("", 64, 500, 2000, { pinnedHwnd: rootHwnd, readBodyText: true, nativeOnly: true });
-        const texts = r.elements.map((e) => e.visibleText).filter((t): t is string => typeof t === "string");
-        return texts.length > 0 ? texts.join("\n") : undefined;
+        return joinHostTexts(r.elements.map((e) => e.visibleText));
       } catch {
         return undefined;
       }
@@ -4212,4 +4339,32 @@ function getSharedRealDeps(): ExecutorDeps {
     },
   };
   return _realDepsCache;
+}
+
+/**
+ * internal #233 PR4 — the control type the UI Automation click may look its element up by, or none.
+ * Both roads match it as a case-insensitive substring of the type name (`actions.rs::matches_with_ct`,
+ * the PowerShell script's `-like`), so `Button` also admits RadioButton and SplitButton: it narrows the
+ * lookup to the type and types whose name contains it, which is what keeps a MenuItem or Hyperlink
+ * of the same name out. Exported for tests.
+ */
+export function clickLookupControlType(entity: UiEntity): string | undefined {
+  const ct = entity.controlType;
+  if (ct === undefined || entity.locator?.uia?.via !== "native") return undefined;
+  return ct === "Edit" || ct === "Document" || ct === "Text" ? undefined : ct;
+}
+
+/**
+ * The host's visible page text from the bodies a read found: their non-empty texts joined, `""` when
+ * every body it found was empty, and `undefined` when no body was read at all. internal #237: a body
+ * caught mid-scroll reads `""` (win2 W1), so an empty body is left out here, where the bodies are read.
+ * That makes a read whose only body is empty `""`, which the read-back check reads again. It does not
+ * close every multi-page shape: with two pages that both had text before and one empty after, the
+ * join is the other page's text alone, which still differs from before and counts as a change (agy on
+ * #921). win2 saw one body in every read on 2026-11-10 (n=1 throughout W1–W3). Exported for tests.
+ */
+export function joinHostTexts(texts: ReadonlyArray<string | undefined>): string | undefined {
+  const read = texts.filter((t): t is string => typeof t === "string");
+  if (read.length === 0) return undefined;
+  return read.filter((t) => t.length > 0).join("\n");
 }

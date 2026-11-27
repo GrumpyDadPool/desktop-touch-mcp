@@ -396,6 +396,24 @@ impl Task for UiaReadScrollPercentAtHwndTask {
     }
 }
 
+/// internal #409 — the windows a Chromium frame's contents area draws its Documents in (`uia::scroll::page_windows_in_contents`).
+#[cfg(windows)]
+pub struct UiaPageWindowsInContentsTask(String);
+
+#[cfg(windows)]
+impl Task for UiaPageWindowsInContentsTask {
+    type Output = Option<Vec<String>>;
+    type JsValue = Option<Vec<String>>;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        uia::scroll::page_windows_in_contents(self.0.clone())
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output)
+    }
+}
+
 #[cfg(windows)]
 pub struct UiaGetSelectedTabTask(String);
 
@@ -406,6 +424,40 @@ impl Task for UiaGetSelectedTabTask {
 
     fn compute(&mut self) -> Result<Self::Output> {
         uia::tabs::get_selected_tab(self.0.clone())
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output)
+    }
+}
+
+/// internal #370 — `wt_focus_terminal_pane`'s task: the pane-focus step of the flash, on its own.
+#[cfg(windows)]
+pub struct WtFocusTerminalPaneTask {
+    hwnd: String,
+    timeout_ms: u32,
+    expected_tab: Option<String>,
+}
+
+#[cfg(windows)]
+impl Task for WtFocusTerminalPaneTask {
+    type Output = String;
+    type JsValue = String;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let raw: i64 = self
+            .hwnd
+            .parse()
+            .map_err(|e| napi::Error::from_reason(format!("wt_focus_terminal_pane: hwnd parse error: {e}")))?;
+        // This caller does not hold the foreground: checked before SetFocus (gate 2 on #936).
+        let outcome = win32::wt_focus::focus_terminal_pane(raw as isize, self.timeout_ms, self.expected_tab.clone(), true);
+        Ok(match outcome {
+            win32::wt_focus::FocusOutcome::Focused => "focused",
+            win32::wt_focus::FocusOutcome::TabChanged => "tab_changed",
+            win32::wt_focus::FocusOutcome::NotFocused => "not_focused",
+            win32::wt_focus::FocusOutcome::ForegroundMoved => "foreground_moved",
+        }
+        .to_string())
     }
 
     fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
@@ -491,11 +543,34 @@ pub fn uia_read_scroll_percent_at_hwnd(
     AsyncTask::new(UiaReadScrollPercentAtHwndTask(opts))
 }
 
+/// internal #409 — the windows the Documents inside a Chromium frame's contents area (`MultiContentsView`) are drawn
+/// in, as decimal strings, or null when the frame has no such area in its UIA tree or it cannot be read.
+#[cfg(windows)]
+#[napi]
+pub fn uia_page_windows_in_contents(frame: String) -> AsyncTask<UiaPageWindowsInContentsTask> {
+    AsyncTask::new(UiaPageWindowsInContentsTask(frame))
+}
+
 /// internal #227 — the selected tab of a Windows Terminal window, or null.
 #[cfg(windows)]
 #[napi]
 pub fn uia_get_selected_tab(hwnd: String) -> AsyncTask<UiaGetSelectedTabTask> {
     AsyncTask::new(UiaGetSelectedTabTask(hwnd))
+}
+
+/// internal #370 — put Windows Terminal's keyboard focus on the one pane of its selected tab, and wait
+/// until UIA reports it focused (`"focused"`), the selected tab is not `expected_tab`
+/// (`"tab_changed"`), another window is in front right before the focus move (`"foreground_moved"`,
+/// nothing moved), or none of these within `timeout_ms` (`"not_focused"`). Call it only while the
+/// window is in front: `SetFocus` activates it.
+#[cfg(windows)]
+#[napi]
+pub fn wt_focus_terminal_pane(
+    hwnd: String,
+    timeout_ms: u32,
+    expected_tab: Option<String>,
+) -> AsyncTask<WtFocusTerminalPaneTask> {
+    AsyncTask::new(WtFocusTerminalPaneTask { hwnd, timeout_ms, expected_tab })
 }
 
 /// Query which HWNDs are on the current virtual desktop.

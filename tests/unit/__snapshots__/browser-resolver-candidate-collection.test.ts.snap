@@ -3,8 +3,35 @@
 exports[`ADR-023 Phase 1 (S1/S7): buildCandidateCollectionJs — bit-equal extraction > emits the full IIFE for a representative by:text + scope query (snapshot) 1`] = `
 "
 (function() {
-  const root = document.querySelector("#checkout");
-  if (!root) return { __error: "ScopeNotFound" };
+
+  function __scopeRoots(sel) {
+    if (sel === null) return [document];
+    const docQsa = typeof Document !== 'undefined' ? Document.prototype.querySelectorAll : document.querySelectorAll;
+    const found = Array.prototype.slice.call(docQsa.call(document, sel));
+    const inSet = new Set(found);
+    const parentGet = typeof Node !== 'undefined' ? Object.getOwnPropertyDescriptor(Node.prototype, 'parentNode').get : null;
+    const parentOf = function(n) { return parentGet ? parentGet.call(n) : n.parentElement; };
+    return found.filter(function(el) {
+      for (let a = parentOf(el); a; a = parentOf(a)) if (inSet.has(a)) return false;
+      return true;
+    });
+  }
+  function __qsaIn(roots, q) {
+    const out = [];
+    for (let i = 0; i < roots.length; i++) {
+      const r = roots[i];
+      const qsa = r === document
+        ? (typeof Document !== 'undefined' ? Document.prototype.querySelectorAll : r.querySelectorAll)
+        : (typeof Element !== 'undefined' ? Element.prototype.querySelectorAll : r.querySelectorAll);
+      const list = qsa.call(r, q);
+      for (let j = 0; j < list.length; j++) out.push(list[j]);
+    }
+    return out;
+  }
+
+  // Every element the scope matches, not only the first (internal #420, win2 on #1022: "#s1, #s2" searched #s1 alone).
+  const roots = __scopeRoots("#checkout");
+  if (roots.length === 0) return { __error: "ScopeNotFound" };
 
   const by = "text";
   const pat = "Submit";
@@ -13,10 +40,41 @@ exports[`ADR-023 Phase 1 (S1/S7): buildCandidateCollectionJs — bit-equal extra
   const viewportOnly = false;
   const maxN = 20;
   const offN = 0;
+  const axMark = null;
+  const axAlone = false;
 
+  // internal #420 — the element the accessibility tree matched, and its score and whether its role is a control.
+  function axOf(el) {
+    if (axMark === null) return null;
+    // The attribute holds one token per call ("<nonce>:<score>:<c>:<role>"), space-separated.
+    const toks = (el.getAttribute('data-dtm-ax') || '').split(' ');
+    for (let i = 0; i < toks.length; i++) {
+      const v = toks[i].split(':');
+      if (v[0] === axMark) return { score: parseFloat(v[1]) || 0.7, control: v[2] === 'c', role: v[3] || '' };
+    }
+    return null;
+  }
   function isVisible(el) {
     const s = window.getComputedStyle(el);
-    if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
+    if (s.display === 'none' || s.visibility === 'hidden') return false;
+    // A checkbox, radio or select the tree exposes is one a page may draw another way: iCheck's opacity: 0 input under
+    // its skin, a select a widget replaces (Choices), a 0x0 radio whose <label> is the button (MkDocs' palette
+    // toggle). It is seen when it has a box of its own or a shown label; the landing read then finds where a person
+    // presses it (the skin, the label, the widget). Any other element at opacity 0 or with no box is hidden: a
+    // honeypot text field, collapsed radios with no label (/code-review and the deep check on #1008).
+    const ax = axOf(el);
+    if (ax && ax.control && ((el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) || el.tagName === 'SELECT')) {
+      const rb = el.getBoundingClientRect();
+      if (rb.width > 0 && rb.height > 0) return true;
+      const labs = el.labels || [];
+      for (let i = 0; i < labs.length; i++) {
+        const ls = window.getComputedStyle(labs[i]);
+        const lr = labs[i].getBoundingClientRect();
+        if (ls.display !== 'none' && ls.visibility !== 'hidden' && ls.opacity !== '0' && lr.width > 0 && lr.height > 0) return true;
+      }
+      return false;
+    }
+    if (s.opacity === '0') return false;
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
   }
@@ -24,28 +82,52 @@ exports[`ADR-023 Phase 1 (S1/S7): buildCandidateCollectionJs — bit-equal extra
     return rect.top < window.innerHeight && rect.bottom > 0 &&
            rect.left < window.innerWidth && rect.right > 0;
   }
-  function bestSelector(el) {
-    if (el.id) return '#' + CSS.escape(el.id);
+  // A selector that matches this element alone in the document, past the scan's time budget too: the one definition
+  // browser_overview shares (internal #420).
+
+  // Matches one element, and that element is el: a link's path is built from el.href, which resolves against the page,
+  // while the selector matches the attribute, so an in-page "#History" link's a[href*="/wiki/Tokyo"] matched the
+  // permalink alone (/code-review on #1012).
+  function __alone(sel, el) {
+    try { const l = document.querySelectorAll(sel); return l.length === 1 && l[0] === el; } catch (e) { return false; }
+  }
+  function __uniqueSelector(el, overdue, extra) {
+    // Past the budget an id is still tried, one query, before the path that asks nothing (/code-review on #1012).
+    if (overdue()) return el.id && __alone('#' + CSS.escape(el.id), el) ? '#' + CSS.escape(el.id) : __pathTo(el, false, overdue);
+    const tg = el.tagName.toLowerCase();
+    const tries = [];
+    if (el.id) tries.push('#' + CSS.escape(el.id));
     const name = el.getAttribute('name');
-    if (name) return el.tagName.toLowerCase() + '[name=' + JSON.stringify(name) + ']';
+    if (name) tries.push(tg + '[name=' + JSON.stringify(name) + ']');
     const aria = el.getAttribute('aria-label');
-    if (aria && aria.length < 80)
-      return el.tagName.toLowerCase() + '[aria-label=' + JSON.stringify(aria) + ']';
+    if (aria && aria.length < 80) tries.push(tg + '[aria-label=' + JSON.stringify(aria) + ']');
+    if (extra) for (const s of extra(el)) tries.push(s);
     for (const attr of ['data-testid', 'data-asin']) {
       const v = el.getAttribute(attr);
-      if (v && v.length < 60) return el.tagName.toLowerCase() + '[' + attr + '=' + JSON.stringify(v) + ']';
+      if (v && v.length < 60) tries.push(tg + '[' + attr + '=' + JSON.stringify(v) + ']');
     }
+    for (const s of tries) if (__alone(s, el)) return s;
+    return __pathTo(el, true, overdue);
+  }
+  function __pathTo(el, ask, overdue) {
     let node = el; let path = '';
-    for (let depth = 0; depth < 2 && node.parentElement; depth++) {
-      const p = node.parentElement;
+    for (let depth = 0; __parent(node); depth++) {
+      const p = __parent(node);
       const idx = Array.from(p.children).indexOf(node) + 1;
       const seg = node.tagName.toLowerCase() + ':nth-child(' + idx + ')';
       path = path ? seg + ' > ' + path : seg;
-      if (p.id) { path = '#' + CSS.escape(p.id) + ' > ' + path; break; }
+      if (p.id && __alone('#' + CSS.escape(p.id), p)) { path = '#' + CSS.escape(p.id) + ' > ' + path; break; }
       node = p;
+      if (ask && depth >= 1 && __alone(path, el)) return path;
+      if (depth >= 7 || overdue()) ask = false;
     }
-    return path || el.tagName.toLowerCase();
+    // Climbed to the top: the path is anchored to the root, so it is unique in fact. A step under <body> alone was
+    // not: a widget a script appends to <html>, outside <body>, matched the same path as one inside (/code-review on
+    // #1012).
+    return path && node === document.documentElement ? ':root > ' + path : path || el.tagName.toLowerCase();
   }
+
+  function bestSelector(el) { return __uniqueSelector(el, () => nowFn() > deadline); }
   function classify(el) {
     const tag = el.tagName.toLowerCase();
     if (tag === 'a') return 'link';
@@ -56,6 +138,46 @@ exports[`ADR-023 Phase 1 (S1/S7): buildCandidateCollectionJs — bit-equal extra
     return 'other';
   }
   // An input's name, never its value — the one definition every CDP script shares.
+
+
+  // var, not const: spliced twice into one scope (ELEMENT_NAME_JS beside pressLandingRuleJs()), it stays valid.
+  var __NOT_TEXT = 'head, script, style, noscript, template, noembed, noframes';
+  var __scriptsRun = null;
+
+  function __matches(c, sel) { return (typeof Element !== 'undefined' ? Element.prototype.matches : c.matches).call(c, sel); }
+  function __closest(c, sel) { return (typeof Element !== 'undefined' ? Element.prototype.closest : c.closest).call(c, sel); }
+  function __contains(a, b) { return (typeof Node !== 'undefined' ? Node.prototype.contains : a.contains).call(a, b); }
+  // A document or a shadow root is not an Element: Document's or DocumentFragment's own (a document's named properties
+  // shadow too: an <img name="querySelectorAll">).
+  function __qsa(n, sel) {
+    if (typeof Document !== 'undefined' && n instanceof Document) return Document.prototype.querySelectorAll.call(n, sel);
+    if (typeof DocumentFragment !== 'undefined' && n instanceof DocumentFragment) return DocumentFragment.prototype.querySelectorAll.call(n, sel);
+    return (typeof Element !== 'undefined' ? Element.prototype.querySelectorAll : n.querySelectorAll).call(n, sel);
+  }
+  // The parent, from Node's own getter: a form whose control is named parentElement turned every walk up the tree into
+  // a loop (form → input → form…), which hung the page script (win2 on #1019). The getter is looked up once per splice.
+  var __PARENT_GET = typeof Node !== 'undefined' ? Object.getOwnPropertyDescriptor(Node.prototype, 'parentElement').get : null;
+  function __parent(n) { return __PARENT_GET ? __PARENT_GET.call(n) : n.parentElement; }
+
+  // probe: whether a browser without the scripting feature may parse a fragment to find out. Only browser_search's
+  // text axes ask for it; a name read answers that scripts run, without writing to the page (/code-review on #1016).
+  function __drawsNothing(a, probe) {
+    if (a.namespaceURI === 'http://www.w3.org/2000/svg') return true;
+    if (a.localName === 'noscript') {
+      if (__scriptsRun !== null) return __scriptsRun;
+      try {
+        const none = matchMedia('(scripting: none)').matches;
+        const on = matchMedia('(scripting: enabled)').matches || matchMedia('(scripting: initial-only)').matches;
+        if (none || on) return (__scriptsRun = !none);
+        if (!probe) return true;
+        const d = document.createElement('div'); d.innerHTML = '<noscript><i></i></noscript>';
+        return (__scriptsRun = !d.querySelector('i'));
+      } catch (e) { return true; }
+    }
+    return getComputedStyle(a).display === 'none';
+  }
+  // An element whose text the page never draws: skipped by every walker that collects an element's words.
+  function __skipsText(c) { return __matches(c, __NOT_TEXT) && __drawsNothing(c, false); }
 
   function __isMasked(el) {
     if (el.tagName === 'INPUT') {
@@ -76,18 +198,18 @@ exports[`ADR-023 Phase 1 (S1/S7): buildCandidateCollectionJs — bit-equal extra
     if (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return true;
     // The editing host, not everything inside it: isContentEditable is true for every descendant,
     // and a draft's headings and links are named by the text the screen shows (2ゲート目 on #623).
-    if (el.isContentEditable && !(el.parentElement && el.parentElement.isContentEditable)) return true;
+    if (el.isContentEditable && !(__parent(el) && __parent(el).isContentEditable)) return true;
     const role = (el.getAttribute('role') || '').toLowerCase();
     return role === 'textbox' || role === 'searchbox';
   }
   function __textWithoutFields(node) {
-    if (node.nodeType === 1 && (__isEntry(node) || __isMasked(node))) return '';
+    if (node.nodeType === 1 && (__isEntry(node) || __isMasked(node) || __skipsText(node))) return '';
     let out = '';
     (function walk(n) {
       for (const c of n.childNodes) {
         if (out.length > 400) return;
         if (c.nodeType === 3) out += c.nodeValue;
-        else if (c.nodeType === 1 && !__isEntry(c) && !__isMasked(c)) walk(c);
+        else if (c.nodeType === 1 && !__isEntry(c) && !__isMasked(c) && !__skipsText(c)) walk(c);
       }
     })(node);
     return out.trim().replace(/\\s+/g, ' ');
@@ -123,6 +245,67 @@ exports[`ADR-023 Phase 1 (S1/S7): buildCandidateCollectionJs — bit-equal extra
     }
     return '';
   }
+  // A control the page keeps out of the tab order and the accessibility tree (Select2's original select: tabindex -1,
+  // aria-hidden): not one a person uses; the widget drawn for it stands in.
+  function __keptFromPeople(el) { return el.getAttribute('aria-hidden') === 'true' && el.getAttribute('tabindex') === '-1'; }
+  // The control a widget stands for: a select inside it (Choices), or the select the page keeps from people just before
+  // the widget's box (Select2 puts its span after the select it hides). A search field inside the widget (Select2's
+  // multiple) is not it, nor a hidden select a script fills for another field.
+  function __standsFor(el) {
+    const inner = el.querySelector('select'); if (inner) return inner;
+    for (let a = el, d = 0; a && d < 4; a = __parent(a), d++) {
+      const prev = a.previousElementSibling;
+      if (prev && prev.tagName === 'SELECT' && __keptFromPeople(prev)) return prev;
+    }
+    return null;
+  }
+  // The widget drawn in place of a native select, the inverse of __standsFor: a combobox or listbox that holds it
+  // (Choices), or one just after it (Select2 puts its span after the select it hides). Only for a select a person does
+  // not see (hidden, no box, transparent, or kept from people): a shown select beside an unrelated widget is its own
+  // control (codex on #1024). Null when nothing stands in: an opacity:0 select laid over a styled label, with no widget,
+  // is pressed and picked as it is (/code-review on #1024).
+  function __standInFor(sel) {
+    const sr = sel.getBoundingClientRect(), scs = getComputedStyle(sel);
+    const unseen = sel.hidden || sr.width * sr.height < 4 || scs.opacity === '0' || scs.visibility === 'hidden' || __keptFromPeople(sel);
+    if (!unseen) return null;
+    const holder = __closest(sel, '[role~=combobox i],[role~=listbox i]');
+    if (holder && holder !== sel) return holder;
+    for (let a = sel, d = 0; a && d < 4; a = __parent(a), d++) {
+      const next = a.nextElementSibling;
+      if (!next) continue;
+      if (__matches(next, '[role~=combobox i],[role~=listbox i]')) return next;
+      const inner = next.querySelector ? next.querySelector('[role~=combobox i],[role~=listbox i]') : null;
+      if (inner) return inner;
+      break;
+    }
+    return null;
+  }
+  // The name a person reads for a control, to list it among others (internal #420): aria-labelledby, then aria-label,
+  // then, for a widget (a combobox or listbox), the label of the select it stands for, then the words it draws. A
+  // button "X" with aria-label "Close dialog" is "Close dialog"; Select2's box is its select's label. A field keeps its
+  // field name, never its value.
+  function __personName(el) {
+    if (__isEntry(el) || __isMasked(el)) return __fieldName(el);
+    const lb = (el.getAttribute('aria-labelledby') || '').trim();
+    if (lb) {
+      const t = lb.split(/\\s+/).map(function(id) {
+        const n = document.getElementById(id);
+        return n ? __textWithoutFields(n) : '';
+      }).filter(Boolean).join(' ');
+      if (t) return t.slice(0, 80);
+    }
+    const aria = (el.getAttribute('aria-label') || '').trim();
+    if (aria) return aria.slice(0, 80);
+    // The role as written: Chrome's tree does not read role="Combobox" as a combobox either (measured on #1017).
+    if (/^(combobox|listbox)$/.test(el.getAttribute('role') || '')) {
+      // The select's own name, by the same rule as any field's: aria-labelledby, aria-label, then its <label>
+      // (/code-review on #1017: a select named by aria-label lent nothing).
+      const inner = __standsFor(el);
+      const t = inner ? __fieldName(inner) : '';
+      if (t) return t;
+    }
+    return __elText(el);
+  }
   function __elText(el) {
     // A <select>'s text is its options, which the page wrote; it keeps the name it had.
     if (el.tagName === 'SELECT' && !__isMasked(el)) return (el.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 80);
@@ -156,14 +339,43 @@ exports[`ADR-023 Phase 1 (S1/S7): buildCandidateCollectionJs — bit-equal extra
   function record(el, score, by) {
     const prev = matchScore.get(el) || 0;
     if (score > prev) { matchScore.set(el, score); matchedByMap.set(el, by); }
+    // The DOM's more specific word for an equal score: a native button the tree also found is 'roleImplicit'
+    // (/code-review on #1011).
+    else if (score === prev && by === 'roleImplicit') matchedByMap.set(el, by);
     if (!pushed.has(el)) { candidates.push(el); pushed.add(el); }
   }
 
-  const all = root.querySelectorAll('*');
+  const all = __qsaIn(roots, '*');
   let candidates = [];
+  // Text the page never draws (DRAWS_NOTHING_JS in _element-name-js.ts): the text axes leave it out, visibleOnly or not
+  // (win2 on #1011: by:'text' with visibleOnly:false listed Amazon's <script> JSON). Text a hidden ancestor hides is
+  // hidden text, which visibleOnly decides. A search scoped into one of them (scope:'head') is answered as asked.
+  function notDrawnText(el) {
+    for (let a = __closest(el, __NOT_TEXT); a; a = __parent(a) ? __closest(__parent(a), __NOT_TEXT) : null) {
+      if (roots.some(function(r) { return a === r || __contains(a, r); })) return false;
+      if (__drawsNothing(a, true)) return true;
+    }
+    return false;
+  }
 
-  if (by === 'selector') {
-    const selectorMatches = Array.from(root.querySelectorAll(pat));
+  if (axMark !== null) {
+    // internal #420 — by:'role' / by:'ariaLabel' from the browser's accessibility tree, marked before this gather.
+    // First, so equal scores keep the tree's document order (a result's place is what results[0] means).
+    const marked = __qsaIn(roots, '[data-dtm-ax]');
+    for (let i = 0; i < marked.length; i++) {
+      const ax = axOf(marked[i]);
+      if (ax) record(marked[i], ax.score, by);
+    }
+  }
+
+  // browser_search adds the DOM reading to the tree's marks: what it found before stays found (a hidden element the
+  // tree leaves out, a control under a misused aria-hidden, a node a re-render replaced after the marking), and an
+  // element both found keeps the higher score. The action resolver takes the tree's answer alone (axAlone), and reads
+  // the DOM only when the tree's answer is empty (resolveBrowserActionTarget).
+  if (axMark !== null && axAlone) {
+    // the tree's answer alone
+  } else if (by === 'selector') {
+    const selectorMatches = __qsaIn(roots, pat);
     for (let i = 0; i < selectorMatches.length; i++) {
       if (overBudget(i)) { aborted = true; break; }
       record(selectorMatches[i], 1.0, 'selector');
@@ -181,7 +393,7 @@ exports[`ADR-023 Phase 1 (S1/S7): buildCandidateCollectionJs — bit-equal extra
       if (!direct) continue;
       const hay = cs ? direct : direct.toLowerCase();
       // What the page masks is not matched: a hit on hidden text would answer what the text says.
-      if (!hay.includes(needle) || __isMasked(el)) continue;
+      if (!hay.includes(needle) || __isMasked(el) || notDrawnText(el)) continue;
       if (hay === needle) record(el, 1.0, 'text');
       else record(el, 0.8, 'text');
     }
@@ -194,7 +406,7 @@ exports[`ADR-023 Phase 1 (S1/S7): buildCandidateCollectionJs — bit-equal extra
       if (overBudget(i++)) { aborted = true; break; }
       const direct = Array.from(el.childNodes).filter(n => n.nodeType === 3).map(n => n.textContent || '').join('').trim();
       if (!direct) continue;
-      if (re.test(direct) && !__isMasked(el)) record(el, 0.9, 'regex');
+      if (re.test(direct) && !__isMasked(el) && !notDrawnText(el)) record(el, 0.9, 'regex');
     }
   } else if (by === 'role') {
     const needle = cs ? pat : pat.toLowerCase();
@@ -206,9 +418,9 @@ exports[`ADR-023 Phase 1 (S1/S7): buildCandidateCollectionJs — bit-equal extra
       if (cmp === needle) record(el, 0.75, 'role');
     }
     // Implicit roles — score slightly higher because they're guaranteed by tag.
-    if (!aborted && needle === 'button')  for (const el of root.querySelectorAll('button')) record(el, 0.85, 'roleImplicit');
-    if (!aborted && needle === 'link')    for (const el of root.querySelectorAll('a[href]')) record(el, 0.85, 'roleImplicit');
-    if (!aborted && needle === 'heading') for (const el of root.querySelectorAll('h1,h2,h3,h4,h5,h6')) record(el, 0.85, 'roleImplicit');
+    if (!aborted && needle === 'button')  for (const el of __qsaIn(roots, 'button')) record(el, 0.85, 'roleImplicit');
+    if (!aborted && needle === 'link')    for (const el of __qsaIn(roots, 'a[href]')) record(el, 0.85, 'roleImplicit');
+    if (!aborted && needle === 'heading') for (const el of __qsaIn(roots, 'h1,h2,h3,h4,h5,h6')) record(el, 0.85, 'roleImplicit');
   } else if (by === 'ariaLabel') {
     const needle = cs ? pat : pat.toLowerCase();
     let i = 0;
@@ -252,7 +464,11 @@ exports[`ADR-023 Phase 1 (S1/S7): buildCandidateCollectionJs — bit-equal extra
     type: classify(el),
     text: elText(el),
     selector: bestSelector(el),
-    role: el.getAttribute('role') || undefined,
+    // internal #420 — the role the browser computed for an element the tree matched (a role attribute it ignored,
+    // role="presentation" on a button, or the first known of "switch checkbox", is not what it is), else the attribute.
+    // Only an ARIA role name (lowercase, doc-chapter too): Chrome's own names (LabelText, StaticText) are not roles a
+    // caller can ask for.
+    role: (/^[a-z]+(-[a-z]+)*$/.test((axOf(el) || {}).role || '') ? axOf(el).role : '') || el.getAttribute('role') || undefined,
     ariaLabel: el.getAttribute('aria-label') || undefined,
     matchedBy: matchedByMap.get(el),
     confidence: score(matchScore.get(el) || 0, visible),
@@ -268,8 +484,35 @@ exports[`ADR-023 Phase 1 (S1/S7): buildCandidateCollectionJs — bit-equal extra
 exports[`ADR-023 Phase 1 PR2: buildActionCandidateFactsJs — gather tail (snapshot) > emits the full fact-gather IIFE for a representative by:text query (snapshot) 1`] = `
 "
 (function() {
-  const root = document.querySelector("#app");
-  if (!root) return { __error: "ScopeNotFound" };
+
+  function __scopeRoots(sel) {
+    if (sel === null) return [document];
+    const docQsa = typeof Document !== 'undefined' ? Document.prototype.querySelectorAll : document.querySelectorAll;
+    const found = Array.prototype.slice.call(docQsa.call(document, sel));
+    const inSet = new Set(found);
+    const parentGet = typeof Node !== 'undefined' ? Object.getOwnPropertyDescriptor(Node.prototype, 'parentNode').get : null;
+    const parentOf = function(n) { return parentGet ? parentGet.call(n) : n.parentElement; };
+    return found.filter(function(el) {
+      for (let a = parentOf(el); a; a = parentOf(a)) if (inSet.has(a)) return false;
+      return true;
+    });
+  }
+  function __qsaIn(roots, q) {
+    const out = [];
+    for (let i = 0; i < roots.length; i++) {
+      const r = roots[i];
+      const qsa = r === document
+        ? (typeof Document !== 'undefined' ? Document.prototype.querySelectorAll : r.querySelectorAll)
+        : (typeof Element !== 'undefined' ? Element.prototype.querySelectorAll : r.querySelectorAll);
+      const list = qsa.call(r, q);
+      for (let j = 0; j < list.length; j++) out.push(list[j]);
+    }
+    return out;
+  }
+
+  // Every element the scope matches, not only the first (internal #420, win2 on #1022: "#s1, #s2" searched #s1 alone).
+  const roots = __scopeRoots("#app");
+  if (roots.length === 0) return { __error: "ScopeNotFound" };
 
   const by = "text";
   const pat = "Save";
@@ -278,10 +521,41 @@ exports[`ADR-023 Phase 1 PR2: buildActionCandidateFactsJs — gather tail (snaps
   const viewportOnly = false;
   const maxN = 200;
   const offN = 0;
+  const axMark = null;
+  const axAlone = true;
 
+  // internal #420 — the element the accessibility tree matched, and its score and whether its role is a control.
+  function axOf(el) {
+    if (axMark === null) return null;
+    // The attribute holds one token per call ("<nonce>:<score>:<c>:<role>"), space-separated.
+    const toks = (el.getAttribute('data-dtm-ax') || '').split(' ');
+    for (let i = 0; i < toks.length; i++) {
+      const v = toks[i].split(':');
+      if (v[0] === axMark) return { score: parseFloat(v[1]) || 0.7, control: v[2] === 'c', role: v[3] || '' };
+    }
+    return null;
+  }
   function isVisible(el) {
     const s = window.getComputedStyle(el);
-    if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
+    if (s.display === 'none' || s.visibility === 'hidden') return false;
+    // A checkbox, radio or select the tree exposes is one a page may draw another way: iCheck's opacity: 0 input under
+    // its skin, a select a widget replaces (Choices), a 0x0 radio whose <label> is the button (MkDocs' palette
+    // toggle). It is seen when it has a box of its own or a shown label; the landing read then finds where a person
+    // presses it (the skin, the label, the widget). Any other element at opacity 0 or with no box is hidden: a
+    // honeypot text field, collapsed radios with no label (/code-review and the deep check on #1008).
+    const ax = axOf(el);
+    if (ax && ax.control && ((el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) || el.tagName === 'SELECT')) {
+      const rb = el.getBoundingClientRect();
+      if (rb.width > 0 && rb.height > 0) return true;
+      const labs = el.labels || [];
+      for (let i = 0; i < labs.length; i++) {
+        const ls = window.getComputedStyle(labs[i]);
+        const lr = labs[i].getBoundingClientRect();
+        if (ls.display !== 'none' && ls.visibility !== 'hidden' && ls.opacity !== '0' && lr.width > 0 && lr.height > 0) return true;
+      }
+      return false;
+    }
+    if (s.opacity === '0') return false;
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
   }
@@ -289,28 +563,52 @@ exports[`ADR-023 Phase 1 PR2: buildActionCandidateFactsJs — gather tail (snaps
     return rect.top < window.innerHeight && rect.bottom > 0 &&
            rect.left < window.innerWidth && rect.right > 0;
   }
-  function bestSelector(el) {
-    if (el.id) return '#' + CSS.escape(el.id);
+  // A selector that matches this element alone in the document, past the scan's time budget too: the one definition
+  // browser_overview shares (internal #420).
+
+  // Matches one element, and that element is el: a link's path is built from el.href, which resolves against the page,
+  // while the selector matches the attribute, so an in-page "#History" link's a[href*="/wiki/Tokyo"] matched the
+  // permalink alone (/code-review on #1012).
+  function __alone(sel, el) {
+    try { const l = document.querySelectorAll(sel); return l.length === 1 && l[0] === el; } catch (e) { return false; }
+  }
+  function __uniqueSelector(el, overdue, extra) {
+    // Past the budget an id is still tried, one query, before the path that asks nothing (/code-review on #1012).
+    if (overdue()) return el.id && __alone('#' + CSS.escape(el.id), el) ? '#' + CSS.escape(el.id) : __pathTo(el, false, overdue);
+    const tg = el.tagName.toLowerCase();
+    const tries = [];
+    if (el.id) tries.push('#' + CSS.escape(el.id));
     const name = el.getAttribute('name');
-    if (name) return el.tagName.toLowerCase() + '[name=' + JSON.stringify(name) + ']';
+    if (name) tries.push(tg + '[name=' + JSON.stringify(name) + ']');
     const aria = el.getAttribute('aria-label');
-    if (aria && aria.length < 80)
-      return el.tagName.toLowerCase() + '[aria-label=' + JSON.stringify(aria) + ']';
+    if (aria && aria.length < 80) tries.push(tg + '[aria-label=' + JSON.stringify(aria) + ']');
+    if (extra) for (const s of extra(el)) tries.push(s);
     for (const attr of ['data-testid', 'data-asin']) {
       const v = el.getAttribute(attr);
-      if (v && v.length < 60) return el.tagName.toLowerCase() + '[' + attr + '=' + JSON.stringify(v) + ']';
+      if (v && v.length < 60) tries.push(tg + '[' + attr + '=' + JSON.stringify(v) + ']');
     }
+    for (const s of tries) if (__alone(s, el)) return s;
+    return __pathTo(el, true, overdue);
+  }
+  function __pathTo(el, ask, overdue) {
     let node = el; let path = '';
-    for (let depth = 0; depth < 2 && node.parentElement; depth++) {
-      const p = node.parentElement;
+    for (let depth = 0; __parent(node); depth++) {
+      const p = __parent(node);
       const idx = Array.from(p.children).indexOf(node) + 1;
       const seg = node.tagName.toLowerCase() + ':nth-child(' + idx + ')';
       path = path ? seg + ' > ' + path : seg;
-      if (p.id) { path = '#' + CSS.escape(p.id) + ' > ' + path; break; }
+      if (p.id && __alone('#' + CSS.escape(p.id), p)) { path = '#' + CSS.escape(p.id) + ' > ' + path; break; }
       node = p;
+      if (ask && depth >= 1 && __alone(path, el)) return path;
+      if (depth >= 7 || overdue()) ask = false;
     }
-    return path || el.tagName.toLowerCase();
+    // Climbed to the top: the path is anchored to the root, so it is unique in fact. A step under <body> alone was
+    // not: a widget a script appends to <html>, outside <body>, matched the same path as one inside (/code-review on
+    // #1012).
+    return path && node === document.documentElement ? ':root > ' + path : path || el.tagName.toLowerCase();
   }
+
+  function bestSelector(el) { return __uniqueSelector(el, () => nowFn() > deadline); }
   function classify(el) {
     const tag = el.tagName.toLowerCase();
     if (tag === 'a') return 'link';
@@ -321,6 +619,46 @@ exports[`ADR-023 Phase 1 PR2: buildActionCandidateFactsJs — gather tail (snaps
     return 'other';
   }
   // An input's name, never its value — the one definition every CDP script shares.
+
+
+  // var, not const: spliced twice into one scope (ELEMENT_NAME_JS beside pressLandingRuleJs()), it stays valid.
+  var __NOT_TEXT = 'head, script, style, noscript, template, noembed, noframes';
+  var __scriptsRun = null;
+
+  function __matches(c, sel) { return (typeof Element !== 'undefined' ? Element.prototype.matches : c.matches).call(c, sel); }
+  function __closest(c, sel) { return (typeof Element !== 'undefined' ? Element.prototype.closest : c.closest).call(c, sel); }
+  function __contains(a, b) { return (typeof Node !== 'undefined' ? Node.prototype.contains : a.contains).call(a, b); }
+  // A document or a shadow root is not an Element: Document's or DocumentFragment's own (a document's named properties
+  // shadow too: an <img name="querySelectorAll">).
+  function __qsa(n, sel) {
+    if (typeof Document !== 'undefined' && n instanceof Document) return Document.prototype.querySelectorAll.call(n, sel);
+    if (typeof DocumentFragment !== 'undefined' && n instanceof DocumentFragment) return DocumentFragment.prototype.querySelectorAll.call(n, sel);
+    return (typeof Element !== 'undefined' ? Element.prototype.querySelectorAll : n.querySelectorAll).call(n, sel);
+  }
+  // The parent, from Node's own getter: a form whose control is named parentElement turned every walk up the tree into
+  // a loop (form → input → form…), which hung the page script (win2 on #1019). The getter is looked up once per splice.
+  var __PARENT_GET = typeof Node !== 'undefined' ? Object.getOwnPropertyDescriptor(Node.prototype, 'parentElement').get : null;
+  function __parent(n) { return __PARENT_GET ? __PARENT_GET.call(n) : n.parentElement; }
+
+  // probe: whether a browser without the scripting feature may parse a fragment to find out. Only browser_search's
+  // text axes ask for it; a name read answers that scripts run, without writing to the page (/code-review on #1016).
+  function __drawsNothing(a, probe) {
+    if (a.namespaceURI === 'http://www.w3.org/2000/svg') return true;
+    if (a.localName === 'noscript') {
+      if (__scriptsRun !== null) return __scriptsRun;
+      try {
+        const none = matchMedia('(scripting: none)').matches;
+        const on = matchMedia('(scripting: enabled)').matches || matchMedia('(scripting: initial-only)').matches;
+        if (none || on) return (__scriptsRun = !none);
+        if (!probe) return true;
+        const d = document.createElement('div'); d.innerHTML = '<noscript><i></i></noscript>';
+        return (__scriptsRun = !d.querySelector('i'));
+      } catch (e) { return true; }
+    }
+    return getComputedStyle(a).display === 'none';
+  }
+  // An element whose text the page never draws: skipped by every walker that collects an element's words.
+  function __skipsText(c) { return __matches(c, __NOT_TEXT) && __drawsNothing(c, false); }
 
   function __isMasked(el) {
     if (el.tagName === 'INPUT') {
@@ -341,18 +679,18 @@ exports[`ADR-023 Phase 1 PR2: buildActionCandidateFactsJs — gather tail (snaps
     if (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return true;
     // The editing host, not everything inside it: isContentEditable is true for every descendant,
     // and a draft's headings and links are named by the text the screen shows (2ゲート目 on #623).
-    if (el.isContentEditable && !(el.parentElement && el.parentElement.isContentEditable)) return true;
+    if (el.isContentEditable && !(__parent(el) && __parent(el).isContentEditable)) return true;
     const role = (el.getAttribute('role') || '').toLowerCase();
     return role === 'textbox' || role === 'searchbox';
   }
   function __textWithoutFields(node) {
-    if (node.nodeType === 1 && (__isEntry(node) || __isMasked(node))) return '';
+    if (node.nodeType === 1 && (__isEntry(node) || __isMasked(node) || __skipsText(node))) return '';
     let out = '';
     (function walk(n) {
       for (const c of n.childNodes) {
         if (out.length > 400) return;
         if (c.nodeType === 3) out += c.nodeValue;
-        else if (c.nodeType === 1 && !__isEntry(c) && !__isMasked(c)) walk(c);
+        else if (c.nodeType === 1 && !__isEntry(c) && !__isMasked(c) && !__skipsText(c)) walk(c);
       }
     })(node);
     return out.trim().replace(/\\s+/g, ' ');
@@ -388,6 +726,67 @@ exports[`ADR-023 Phase 1 PR2: buildActionCandidateFactsJs — gather tail (snaps
     }
     return '';
   }
+  // A control the page keeps out of the tab order and the accessibility tree (Select2's original select: tabindex -1,
+  // aria-hidden): not one a person uses; the widget drawn for it stands in.
+  function __keptFromPeople(el) { return el.getAttribute('aria-hidden') === 'true' && el.getAttribute('tabindex') === '-1'; }
+  // The control a widget stands for: a select inside it (Choices), or the select the page keeps from people just before
+  // the widget's box (Select2 puts its span after the select it hides). A search field inside the widget (Select2's
+  // multiple) is not it, nor a hidden select a script fills for another field.
+  function __standsFor(el) {
+    const inner = el.querySelector('select'); if (inner) return inner;
+    for (let a = el, d = 0; a && d < 4; a = __parent(a), d++) {
+      const prev = a.previousElementSibling;
+      if (prev && prev.tagName === 'SELECT' && __keptFromPeople(prev)) return prev;
+    }
+    return null;
+  }
+  // The widget drawn in place of a native select, the inverse of __standsFor: a combobox or listbox that holds it
+  // (Choices), or one just after it (Select2 puts its span after the select it hides). Only for a select a person does
+  // not see (hidden, no box, transparent, or kept from people): a shown select beside an unrelated widget is its own
+  // control (codex on #1024). Null when nothing stands in: an opacity:0 select laid over a styled label, with no widget,
+  // is pressed and picked as it is (/code-review on #1024).
+  function __standInFor(sel) {
+    const sr = sel.getBoundingClientRect(), scs = getComputedStyle(sel);
+    const unseen = sel.hidden || sr.width * sr.height < 4 || scs.opacity === '0' || scs.visibility === 'hidden' || __keptFromPeople(sel);
+    if (!unseen) return null;
+    const holder = __closest(sel, '[role~=combobox i],[role~=listbox i]');
+    if (holder && holder !== sel) return holder;
+    for (let a = sel, d = 0; a && d < 4; a = __parent(a), d++) {
+      const next = a.nextElementSibling;
+      if (!next) continue;
+      if (__matches(next, '[role~=combobox i],[role~=listbox i]')) return next;
+      const inner = next.querySelector ? next.querySelector('[role~=combobox i],[role~=listbox i]') : null;
+      if (inner) return inner;
+      break;
+    }
+    return null;
+  }
+  // The name a person reads for a control, to list it among others (internal #420): aria-labelledby, then aria-label,
+  // then, for a widget (a combobox or listbox), the label of the select it stands for, then the words it draws. A
+  // button "X" with aria-label "Close dialog" is "Close dialog"; Select2's box is its select's label. A field keeps its
+  // field name, never its value.
+  function __personName(el) {
+    if (__isEntry(el) || __isMasked(el)) return __fieldName(el);
+    const lb = (el.getAttribute('aria-labelledby') || '').trim();
+    if (lb) {
+      const t = lb.split(/\\s+/).map(function(id) {
+        const n = document.getElementById(id);
+        return n ? __textWithoutFields(n) : '';
+      }).filter(Boolean).join(' ');
+      if (t) return t.slice(0, 80);
+    }
+    const aria = (el.getAttribute('aria-label') || '').trim();
+    if (aria) return aria.slice(0, 80);
+    // The role as written: Chrome's tree does not read role="Combobox" as a combobox either (measured on #1017).
+    if (/^(combobox|listbox)$/.test(el.getAttribute('role') || '')) {
+      // The select's own name, by the same rule as any field's: aria-labelledby, aria-label, then its <label>
+      // (/code-review on #1017: a select named by aria-label lent nothing).
+      const inner = __standsFor(el);
+      const t = inner ? __fieldName(inner) : '';
+      if (t) return t;
+    }
+    return __elText(el);
+  }
   function __elText(el) {
     // A <select>'s text is its options, which the page wrote; it keeps the name it had.
     if (el.tagName === 'SELECT' && !__isMasked(el)) return (el.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 80);
@@ -421,14 +820,43 @@ exports[`ADR-023 Phase 1 PR2: buildActionCandidateFactsJs — gather tail (snaps
   function record(el, score, by) {
     const prev = matchScore.get(el) || 0;
     if (score > prev) { matchScore.set(el, score); matchedByMap.set(el, by); }
+    // The DOM's more specific word for an equal score: a native button the tree also found is 'roleImplicit'
+    // (/code-review on #1011).
+    else if (score === prev && by === 'roleImplicit') matchedByMap.set(el, by);
     if (!pushed.has(el)) { candidates.push(el); pushed.add(el); }
   }
 
-  const all = root.querySelectorAll('*');
+  const all = __qsaIn(roots, '*');
   let candidates = [];
+  // Text the page never draws (DRAWS_NOTHING_JS in _element-name-js.ts): the text axes leave it out, visibleOnly or not
+  // (win2 on #1011: by:'text' with visibleOnly:false listed Amazon's <script> JSON). Text a hidden ancestor hides is
+  // hidden text, which visibleOnly decides. A search scoped into one of them (scope:'head') is answered as asked.
+  function notDrawnText(el) {
+    for (let a = __closest(el, __NOT_TEXT); a; a = __parent(a) ? __closest(__parent(a), __NOT_TEXT) : null) {
+      if (roots.some(function(r) { return a === r || __contains(a, r); })) return false;
+      if (__drawsNothing(a, true)) return true;
+    }
+    return false;
+  }
 
-  if (by === 'selector') {
-    const selectorMatches = Array.from(root.querySelectorAll(pat));
+  if (axMark !== null) {
+    // internal #420 — by:'role' / by:'ariaLabel' from the browser's accessibility tree, marked before this gather.
+    // First, so equal scores keep the tree's document order (a result's place is what results[0] means).
+    const marked = __qsaIn(roots, '[data-dtm-ax]');
+    for (let i = 0; i < marked.length; i++) {
+      const ax = axOf(marked[i]);
+      if (ax) record(marked[i], ax.score, by);
+    }
+  }
+
+  // browser_search adds the DOM reading to the tree's marks: what it found before stays found (a hidden element the
+  // tree leaves out, a control under a misused aria-hidden, a node a re-render replaced after the marking), and an
+  // element both found keeps the higher score. The action resolver takes the tree's answer alone (axAlone), and reads
+  // the DOM only when the tree's answer is empty (resolveBrowserActionTarget).
+  if (axMark !== null && axAlone) {
+    // the tree's answer alone
+  } else if (by === 'selector') {
+    const selectorMatches = __qsaIn(roots, pat);
     for (let i = 0; i < selectorMatches.length; i++) {
       if (overBudget(i)) { aborted = true; break; }
       record(selectorMatches[i], 1.0, 'selector');
@@ -446,7 +874,7 @@ exports[`ADR-023 Phase 1 PR2: buildActionCandidateFactsJs — gather tail (snaps
       if (!direct) continue;
       const hay = cs ? direct : direct.toLowerCase();
       // What the page masks is not matched: a hit on hidden text would answer what the text says.
-      if (!hay.includes(needle) || __isMasked(el)) continue;
+      if (!hay.includes(needle) || __isMasked(el) || notDrawnText(el)) continue;
       if (hay === needle) record(el, 1.0, 'text');
       else record(el, 0.8, 'text');
     }
@@ -459,7 +887,7 @@ exports[`ADR-023 Phase 1 PR2: buildActionCandidateFactsJs — gather tail (snaps
       if (overBudget(i++)) { aborted = true; break; }
       const direct = Array.from(el.childNodes).filter(n => n.nodeType === 3).map(n => n.textContent || '').join('').trim();
       if (!direct) continue;
-      if (re.test(direct) && !__isMasked(el)) record(el, 0.9, 'regex');
+      if (re.test(direct) && !__isMasked(el) && !notDrawnText(el)) record(el, 0.9, 'regex');
     }
   } else if (by === 'role') {
     const needle = cs ? pat : pat.toLowerCase();
@@ -471,9 +899,9 @@ exports[`ADR-023 Phase 1 PR2: buildActionCandidateFactsJs — gather tail (snaps
       if (cmp === needle) record(el, 0.75, 'role');
     }
     // Implicit roles — score slightly higher because they're guaranteed by tag.
-    if (!aborted && needle === 'button')  for (const el of root.querySelectorAll('button')) record(el, 0.85, 'roleImplicit');
-    if (!aborted && needle === 'link')    for (const el of root.querySelectorAll('a[href]')) record(el, 0.85, 'roleImplicit');
-    if (!aborted && needle === 'heading') for (const el of root.querySelectorAll('h1,h2,h3,h4,h5,h6')) record(el, 0.85, 'roleImplicit');
+    if (!aborted && needle === 'button')  for (const el of __qsaIn(roots, 'button')) record(el, 0.85, 'roleImplicit');
+    if (!aborted && needle === 'link')    for (const el of __qsaIn(roots, 'a[href]')) record(el, 0.85, 'roleImplicit');
+    if (!aborted && needle === 'heading') for (const el of __qsaIn(roots, 'h1,h2,h3,h4,h5,h6')) record(el, 0.85, 'roleImplicit');
   } else if (by === 'ariaLabel') {
     const needle = cs ? pat : pat.toLowerCase();
     let i = 0;
@@ -518,6 +946,11 @@ exports[`ADR-023 Phase 1 PR2: buildActionCandidateFactsJs — gather tail (snaps
   // cap so total/candidates reflect the role-filtered pool (plan §S4 role combine).
   const roleFilter = null;
   function roleMatches(el) {
+    // internal #420 — an element the accessibility tree matched passes on the role the browser computed, or on the
+    // attribute reading below, as before #1008 (role:'textbox' still takes a search field, a searchbox, by its name);
+    // the computed role adds to the attribute reading, it does not narrow it (/code-review on #1008).
+    const axr = axOf(el);
+    if (axr && axr.role === roleFilter) return true;
     const explicit = (el.getAttribute('role') || '').toLowerCase();
     if (explicit === roleFilter) return true;
     const tg = el.tagName.toLowerCase();
@@ -544,11 +977,62 @@ exports[`ADR-023 Phase 1 PR2: buildActionCandidateFactsJs — gather tail (snaps
     let node = el;
     for (let d = 0; node && d <= D; d++) {
       if (roleMatches(node)) return true;
-      node = node.parentElement;
+      node = __parent(node);
     }
     return false;
   }
-  const pool = roleFilter ? filtered.filter(function(e) { return roleMatchesChain(e.el); }) : filtered;
+  let pool = roleFilter ? filtered.filter(function(e) { return roleMatchesChain(e.el); }) : filtered;
+  // What an empty pool left out, for its answer (internal #420): it is not "nothing matches" when every match was
+  // hidden, of another role, or the scan stopped early (/code-review on the zero-match answer). Each match is counted
+  // on both tests, and the answer states the counts only, not what would make a match pressable. Counted only for an
+  // empty pool.
+  let seen = null;
+  if (pool.length === 0) {
+    const shown = new Set(filtered.map(function(e) { return e.el; }));
+    let hidden = 0, offRole = 0;
+    for (let i = 0; i < candidates.length; i++) {
+      if (!shown.has(candidates[i])) hidden++;
+      if (roleFilter && !roleMatchesChain(candidates[i])) offRole++;
+    }
+    // While a modal <dialog> is open, the browser's tree leaves out the page behind it (ignoredReasons
+    // activeModalDialog: no name, no role), so by:'role' and by:'ariaLabel' cannot find a match there. The top modal
+    // dialog holds the focus (the rest of the page is inert), so it is found from the focused element, through open
+    // shadow roots and slots (a web component's dialog), and a lower dialog of two stacked ones is behind it. In a
+    // shadow root, its outermost host stands for it. Said when part of what was searched lies outside it; with the focus in no
+    // modal dialog, a single one open on the page stands for it, and otherwise nothing is said.
+    let behindModal = false;
+    if (by === 'role' || by === 'ariaLabel') {
+      try {
+        // From Document's and ShadowRoot's own getters: a page's <img name="activeElement"> shadows document's (/code-review).
+        const docAct = Object.getOwnPropertyDescriptor(Document.prototype, 'activeElement').get;
+        const srAct = Object.getOwnPropertyDescriptor(ShadowRoot.prototype, 'activeElement').get;
+        const actGet = function(n) { return n === document ? docAct.call(n) : srAct.call(n); };
+        const pnGet = Object.getOwnPropertyDescriptor(Node.prototype, 'parentNode').get;
+        // The composed tree: an element slotted into a shadow root's dialog climbs through its slot (/code-review).
+        const slotGet = Object.getOwnPropertyDescriptor(Element.prototype, 'assignedSlot').get;
+        let a = actGet(document);
+        while (a && a.shadowRoot && actGet(a.shadowRoot)) a = actGet(a.shadowRoot);
+        let top = null;
+        for (let n = a; n; ) {
+          if (!top && n.nodeType === 1 && n.tagName === 'DIALOG' && __matches(n, ':modal')) top = n;
+          const p = (n.nodeType === 1 && slotGet.call(n)) || pnGet.call(n);
+          if (p && p.nodeType === 11 && p.host) { if (top) top = p.host; n = p.host; } else n = p;
+        }
+        if (top === null) {
+          const modals = Document.prototype.querySelectorAll.call(document, 'dialog:modal');
+          if (modals.length === 1) top = modals[0];
+        }
+        behindModal = top !== null && roots.some(function(r) { return !__contains(top, r); });
+      } catch (e) { /* a browser without :modal, or no DOM: not said */ }
+    }
+    seen = { matched: candidates.length, hidden: hidden, offRole: offRole, cut: aborted };
+    if (behindModal) seen.behindModal = true;
+  }
+  // internal #420 — a control with an equal accessible name wins over names containing it, among the matches seen and
+  // of the role asked for. Only a control: a heading or a section named exactly so stays beside the field whose name
+  // contains it, so the field is still found (/code-review on #1008).
+  function axExactControl(e) { const a = axOf(e.el); return !!a && a.score >= 0.95 && a.control; }
+  if (axMark !== null && pool.some(axExactControl)) pool = pool.filter(axExactControl);
   const top = pool.slice(0, N);
 
   // Physical-coord conversion constants (getElementScreenCoords formula,
@@ -564,21 +1048,418 @@ exports[`ADR-023 Phase 1 PR2: buildActionCandidateFactsJs — gather tail (snaps
   var chromeW = Math.round((window.outerWidth - innerWidthDip) / 2);
   var chromeH = window.outerHeight - innerHeightDip - (window.outerWidth - innerWidthDip <= 32 ? chromeW : 0);
 
+  // The press rule browser_click's press path uses (press-landing.ts), for a 0x0 control pressed through its label.
+
+
+
+  // var, not const: spliced twice into one scope (ELEMENT_NAME_JS beside pressLandingRuleJs()), it stays valid.
+  var __NOT_TEXT = 'head, script, style, noscript, template, noembed, noframes';
+  var __scriptsRun = null;
+
+  function __matches(c, sel) { return (typeof Element !== 'undefined' ? Element.prototype.matches : c.matches).call(c, sel); }
+  function __closest(c, sel) { return (typeof Element !== 'undefined' ? Element.prototype.closest : c.closest).call(c, sel); }
+  function __contains(a, b) { return (typeof Node !== 'undefined' ? Node.prototype.contains : a.contains).call(a, b); }
+  // A document or a shadow root is not an Element: Document's or DocumentFragment's own (a document's named properties
+  // shadow too: an <img name="querySelectorAll">).
+  function __qsa(n, sel) {
+    if (typeof Document !== 'undefined' && n instanceof Document) return Document.prototype.querySelectorAll.call(n, sel);
+    if (typeof DocumentFragment !== 'undefined' && n instanceof DocumentFragment) return DocumentFragment.prototype.querySelectorAll.call(n, sel);
+    return (typeof Element !== 'undefined' ? Element.prototype.querySelectorAll : n.querySelectorAll).call(n, sel);
+  }
+  // The parent, from Node's own getter: a form whose control is named parentElement turned every walk up the tree into
+  // a loop (form → input → form…), which hung the page script (win2 on #1019). The getter is looked up once per splice.
+  var __PARENT_GET = typeof Node !== 'undefined' ? Object.getOwnPropertyDescriptor(Node.prototype, 'parentElement').get : null;
+  function __parent(n) { return __PARENT_GET ? __PARENT_GET.call(n) : n.parentElement; }
+
+  // probe: whether a browser without the scripting feature may parse a fragment to find out. Only browser_search's
+  // text axes ask for it; a name read answers that scripts run, without writing to the page (/code-review on #1016).
+  function __drawsNothing(a, probe) {
+    if (a.namespaceURI === 'http://www.w3.org/2000/svg') return true;
+    if (a.localName === 'noscript') {
+      if (__scriptsRun !== null) return __scriptsRun;
+      try {
+        const none = matchMedia('(scripting: none)').matches;
+        const on = matchMedia('(scripting: enabled)').matches || matchMedia('(scripting: initial-only)').matches;
+        if (none || on) return (__scriptsRun = !none);
+        if (!probe) return true;
+        const d = document.createElement('div'); d.innerHTML = '<noscript><i></i></noscript>';
+        return (__scriptsRun = !d.querySelector('i'));
+      } catch (e) { return true; }
+    }
+    return getComputedStyle(a).display === 'none';
+  }
+  // An element whose text the page never draws: skipped by every walker that collects an element's words.
+  function __skipsText(c) { return __matches(c, __NOT_TEXT) && __drawsNothing(c, false); }
+
+  function __isMasked(el) {
+    if (el.tagName === 'INPUT') {
+      const t = (el.type || '').toLowerCase();
+      if (t === 'password') return true;
+      // An input that draws no text has nothing for the style to hide; an inherited one had
+      // withheld a hidden input's value and a checkbox's state (2ゲート目 on #623). A file input
+      // draws the chosen file's name, so it stays under the style (win's outside read).
+      if (/^(hidden|checkbox|radio|range|color|image)$/.test(t)) return false;
+    }
+    try {
+      const s = window.getComputedStyle(el);
+      const sec = s.webkitTextSecurity || s.getPropertyValue('-webkit-text-security');
+      return !!sec && sec !== 'none';
+    } catch (e) { return false; }
+  }
+  function __isEntry(el) {
+    if (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return true;
+    // The editing host, not everything inside it: isContentEditable is true for every descendant,
+    // and a draft's headings and links are named by the text the screen shows (2ゲート目 on #623).
+    if (el.isContentEditable && !(__parent(el) && __parent(el).isContentEditable)) return true;
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    return role === 'textbox' || role === 'searchbox';
+  }
+  function __textWithoutFields(node) {
+    if (node.nodeType === 1 && (__isEntry(node) || __isMasked(node) || __skipsText(node))) return '';
+    let out = '';
+    (function walk(n) {
+      for (const c of n.childNodes) {
+        if (out.length > 400) return;
+        if (c.nodeType === 3) out += c.nodeValue;
+        else if (c.nodeType === 1 && !__isEntry(c) && !__isMasked(c) && !__skipsText(c)) walk(c);
+      }
+    })(node);
+    return out.trim().replace(/\\s+/g, ' ');
+  }
+  function __fieldName(el) {
+    const lb = el.getAttribute('aria-labelledby');
+    if (lb) {
+      const t = lb.trim().split(/\\s+/).map(function(id) {
+        const n = document.getElementById(id);
+        return n ? __textWithoutFields(n) : '';
+      }).filter(Boolean).join(' ');
+      if (t) return t.slice(0, 80);
+    }
+    const aria = (el.getAttribute('aria-label') || '').trim();
+    if (aria) return aria.slice(0, 80);
+    if (el.labels && el.labels.length) {
+      const t = Array.from(el.labels).map(function(l) { return __textWithoutFields(l); }).filter(Boolean).join(' ');
+      if (t) return t.slice(0, 80);
+    }
+    const type = el.tagName === 'INPUT' ? (el.getAttribute('type') || '').toLowerCase() : '';
+    const pressable = /^(button|submit|reset|image)$/.test(type);
+    if (type === 'image') {
+      const alt = (el.getAttribute('alt') || '').trim();
+      if (alt) return alt.slice(0, 80);
+    } else if (pressable && !__isMasked(el)) {
+      // A caption the page draws as dots is withheld like any other masked text (PR 側 codex on #623).
+      const caption = (el.value || '').trim();
+      if (caption) return caption.slice(0, 80);
+    }
+    for (const attr of pressable ? ['title'] : ['title', 'placeholder', 'aria-placeholder']) {
+      const v = (el.getAttribute(attr) || '').trim();
+      if (v) return v.slice(0, 80);
+    }
+    return '';
+  }
+  // A control the page keeps out of the tab order and the accessibility tree (Select2's original select: tabindex -1,
+  // aria-hidden): not one a person uses; the widget drawn for it stands in.
+  function __keptFromPeople(el) { return el.getAttribute('aria-hidden') === 'true' && el.getAttribute('tabindex') === '-1'; }
+  // The control a widget stands for: a select inside it (Choices), or the select the page keeps from people just before
+  // the widget's box (Select2 puts its span after the select it hides). A search field inside the widget (Select2's
+  // multiple) is not it, nor a hidden select a script fills for another field.
+  function __standsFor(el) {
+    const inner = el.querySelector('select'); if (inner) return inner;
+    for (let a = el, d = 0; a && d < 4; a = __parent(a), d++) {
+      const prev = a.previousElementSibling;
+      if (prev && prev.tagName === 'SELECT' && __keptFromPeople(prev)) return prev;
+    }
+    return null;
+  }
+  // The widget drawn in place of a native select, the inverse of __standsFor: a combobox or listbox that holds it
+  // (Choices), or one just after it (Select2 puts its span after the select it hides). Only for a select a person does
+  // not see (hidden, no box, transparent, or kept from people): a shown select beside an unrelated widget is its own
+  // control (codex on #1024). Null when nothing stands in: an opacity:0 select laid over a styled label, with no widget,
+  // is pressed and picked as it is (/code-review on #1024).
+  function __standInFor(sel) {
+    const sr = sel.getBoundingClientRect(), scs = getComputedStyle(sel);
+    const unseen = sel.hidden || sr.width * sr.height < 4 || scs.opacity === '0' || scs.visibility === 'hidden' || __keptFromPeople(sel);
+    if (!unseen) return null;
+    const holder = __closest(sel, '[role~=combobox i],[role~=listbox i]');
+    if (holder && holder !== sel) return holder;
+    for (let a = sel, d = 0; a && d < 4; a = __parent(a), d++) {
+      const next = a.nextElementSibling;
+      if (!next) continue;
+      if (__matches(next, '[role~=combobox i],[role~=listbox i]')) return next;
+      const inner = next.querySelector ? next.querySelector('[role~=combobox i],[role~=listbox i]') : null;
+      if (inner) return inner;
+      break;
+    }
+    return null;
+  }
+  // The name a person reads for a control, to list it among others (internal #420): aria-labelledby, then aria-label,
+  // then, for a widget (a combobox or listbox), the label of the select it stands for, then the words it draws. A
+  // button "X" with aria-label "Close dialog" is "Close dialog"; Select2's box is its select's label. A field keeps its
+  // field name, never its value.
+  function __personName(el) {
+    if (__isEntry(el) || __isMasked(el)) return __fieldName(el);
+    const lb = (el.getAttribute('aria-labelledby') || '').trim();
+    if (lb) {
+      const t = lb.split(/\\s+/).map(function(id) {
+        const n = document.getElementById(id);
+        return n ? __textWithoutFields(n) : '';
+      }).filter(Boolean).join(' ');
+      if (t) return t.slice(0, 80);
+    }
+    const aria = (el.getAttribute('aria-label') || '').trim();
+    if (aria) return aria.slice(0, 80);
+    // The role as written: Chrome's tree does not read role="Combobox" as a combobox either (measured on #1017).
+    if (/^(combobox|listbox)$/.test(el.getAttribute('role') || '')) {
+      // The select's own name, by the same rule as any field's: aria-labelledby, aria-label, then its <label>
+      // (/code-review on #1017: a select named by aria-label lent nothing).
+      const inner = __standsFor(el);
+      const t = inner ? __fieldName(inner) : '';
+      if (t) return t;
+    }
+    return __elText(el);
+  }
+  function __elText(el) {
+    // A <select>'s text is its options, which the page wrote; it keeps the name it had.
+    if (el.tagName === 'SELECT' && !__isMasked(el)) return (el.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 80);
+    if (__isEntry(el) || __isMasked(el)) return __fieldName(el);
+    return __textWithoutFields(el).slice(0, 80);
+  }
+
+  // The prototype's closest, matches and contains: a <form> exposes a control named so as form.closest (and a custom
+  // element can define its own), and a call on it threw "hit.closest is not a function" (win2 on #1018).
+  // SAFE_DOM_JS's, which ELEMENT_NAME_JS above brings (one definition: /code-review on #1019).
+  function __dtmClosest(n, s) { return __closest(n, s); }
+  function __dtmMatches(n, s) { return __matches(n, s); }
+  function __dtmContains(a, b) { return __contains(a, b); }
+  var __DTM_INTERACTIVE = 'a[href],button,input,select,textarea,summary,[contenteditable=""],[contenteditable=true],[role=button],[role=link],[role=checkbox],[role=radio],[role=switch],[role=tab],[role=menuitem],[role=option],[role=combobox],[role=textbox],[tabindex]:not([tabindex="-1"])';
+  var __DTM_DIALOG = 'dialog,[role=dialog],[role=alertdialog],[aria-modal=true]';
+  function __dtmArea(n) { var r = n.getBoundingClientRect(); return r.width * r.height; }
+  // A dialog counts only while it is drawn: an open <dialog>, or any other with a box and not hidden by CSS
+  // (/code-review on #1004: a hidden Bootstrap .modal named a loading spinner a dialog).
+  function __dtmHiddenFromPeople(n) {
+    if (n.getAttribute('aria-hidden') === 'true') return true;
+    var r = n.getBoundingClientRect(); if (r.width <= 2 && r.height <= 2) return true;
+    return getComputedStyle(n).opacity === '0';
+  }
+  function __dtmRoles(n) {
+    var r = n.getAttribute('role'); if (r) return [r];
+    var t = n.tagName, ty = (n.getAttribute('type') || '').toLowerCase();
+    if (t === 'SELECT') return ['combobox', 'listbox'];
+    if (t === 'INPUT' && ty === 'checkbox') return ['checkbox', 'switch'];
+    if (t === 'INPUT' && ty === 'radio') return ['radio'];
+    if (t === 'TEXTAREA' || (t === 'INPUT' && ['', 'text', 'search', 'email', 'url', 'tel', 'number'].indexOf(ty) >= 0)) return ['textbox', 'searchbox', 'combobox'];
+    return [];
+  }
+  // The controls of the element's kind drawn beside it in its parent (outside the element), which stand for it while
+  // it is hidden from people. The press goes to such a control's own point: Select2 opens on its combobox, and a
+  // press on the widget's outer wrapper does nothing (win2 on #1004, db867002).
+  function __dtmSameKindControls(el) {
+    var want = __dtmRoles(el), parent = __parent(el), out = [];
+    if (want.length === 0 || !parent || !__dtmHiddenFromPeople(el)) return out;
+    var nodes = __qsa(parent, '[role]');
+    for (var i = 0; i < nodes.length && out.length < 4; i++) {
+      if (nodes[i] === el || __dtmContains(el, nodes[i]) || __dtmContains(nodes[i], el)) continue;
+      if (want.indexOf(nodes[i].getAttribute('role')) >= 0) out.push(nodes[i]);
+    }
+    return out;
+  }
+  function __dtmShown(d) {
+    if (!d || !d.getBoundingClientRect) return false;
+    if (d.tagName === 'DIALOG' && !d.open) return false;
+    var r = d.getBoundingClientRect(); if (r.width === 0 || r.height === 0) return false;
+    var cs = getComputedStyle(d); return cs.display !== 'none' && cs.visibility !== 'hidden';
+  }
+  function __dtmModal(d) {
+    if (!d || !d.matches) return false;
+    if (d.getAttribute('aria-modal') === 'true') return true;
+    try { return d.tagName === 'DIALOG' && __dtmMatches(d, ':modal'); } catch (e) { return false; }
+  }
+  // A modal dialog that is shown and does not hold the element: a person answers it first.
+  // A shown modal that does not hold the element and is in front of it: when the element is itself inside a shown
+  // modal (a second modal opened over the first), a modal counts only if what is at the element's centre is in it
+  // (/code-review on #1004: modal A under a modal B holding the element is not in front of it).
+  function __dtmModalAgainst(el) {
+    var all = document.querySelectorAll(__DTM_DIALOG), mine = false, i;
+    for (i = 0; i < all.length; i++) if (__dtmModal(all[i]) && __dtmShown(all[i]) && __dtmContains(all[i], el)) mine = true;
+    var r = el.getBoundingClientRect(), hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    for (i = 0; i < all.length; i++) {
+      if (!__dtmModal(all[i]) || !__dtmShown(all[i]) || __dtmContains(all[i], el)) continue;
+      if (!mine || (hit && __dtmContains(all[i], hit))) return all[i];
+    }
+    return null;
+  }
+  function __dtmShownDialogIn(root) {
+    // An element, a document or a shadow root (where there is no Element, the unit tests' fake DOM: any with the method).
+    if (!root || (typeof Element !== 'undefined' ? !(root instanceof Element || root instanceof Document || root instanceof DocumentFragment) : !root.querySelectorAll)) return null;
+    var all = __qsa(root, __DTM_DIALOG);
+    for (var i = 0; i < all.length; i++) if (__dtmShown(all[i])) return all[i];
+    return null;
+  }
+  // Names come from the one naming every CDP script shares (ELEMENT_NAME_JS): an entry's value is never a name, and
+  // what the page masks is never read out — a password field over the element, or in what is in front of it, is
+  // named by its label, never by what was typed into it (codex on #1004, P1).
+  function __dtmName(n) {
+    if (!n || !n.getAttribute) return '';
+    var v = '';
+    if (__isEntry(n) || __isMasked(n)) v = __fieldName(n);
+    else {
+      v = (n.getAttribute('aria-label') || '').trim();
+      if (!v) {
+        var lb = n.getAttribute('aria-labelledby');
+        if (lb) v = lb.trim().split(/\\s+/).map(function(id) { var t = document.getElementById(id); return t ? __textWithoutFields(t) : ''; }).join(' ').trim();
+      }
+      if (!v) v = (n.getAttribute('title') || n.getAttribute('alt') || '').trim();
+      if (!v) v = __textWithoutFields(n);
+    }
+    return String(v || '').replace(/\\s+/g, ' ').trim().slice(0, 40);
+  }
+  function __dtmLandsOn(el, hit) {
+    if (!hit) return { ok: false, how: 'nothing' };
+    if (hit === el) return { ok: true, how: 'self' };
+    if (__dtmContains(el, hit)) return { ok: true, how: 'inside' };
+    // An element inside a button or a link is pressed as that button or link, as Playwright retargets its target
+    // ('button-link'): an icon with pointer-events: none inside a close button is pressed through the button, which
+    // is where a person's press goes (/code-review on #1005: the old browser_click road clicked it so).
+    // Only an element that is not itself a control (Playwright keeps a button, a link or a field as it is), and only
+    // a hit with no other control or label between it and the host: a press on another button in the same card is
+    // not a press on this one (/code-review on #1005, round 2).
+    var host = !__dtmMatches(el, __DTM_INTERACTIVE) && __parent(el) ? __dtmClosest(__parent(el), 'a[href],button,[role=button],[role=link]') : null;
+    if (host && (hit === host || __dtmContains(host, hit))) {
+      // A node that holds the element (a focusable wrapper inside the link) is the element's own way to the host, not
+      // a control beside it (round 3).
+      for (var hn = hit; hn && hn !== host; hn = __parent(hn)) if (!__dtmContains(hn, el) && (__dtmMatches(hn, __DTM_INTERACTIVE) || hn.tagName === 'LABEL')) return { ok: false, how: 'covered' };
+      return { ok: true, how: 'host' };
+    }
+    var lab = hit.nodeType === 1 ? __dtmClosest(hit, 'label') : null;
+    if (lab) {
+      if (lab.control === el) {
+        // Interactive content inside the label (a "Terms" link in "I agree to the Terms") does not activate the
+        // control; a press there follows the link (/code-review on #1004).
+        for (var m = hit; m && m !== lab; m = __parent(m)) if (m !== el && __dtmMatches(m, __DTM_INTERACTIVE)) return { ok: false, how: 'covered' };
+        return { ok: true, how: 'own_label' };
+      }
+      if (lab.control) return { ok: false, how: 'other_label' };
+    }
+    // A hit that holds the element (its wrapper, with the element taking no pointer input) is not a skin of it.
+    if (__dtmContains(hit, el)) return { ok: false, how: 'container' };
+    // A replacement: the element is hidden from people (aria-hidden, a 1-2px box, or fully transparent) and the hit
+    // is a control in the element's own parent — Select2 hides the native <select> (aria-hidden, clipped) and draws
+    // its combobox beside it. A person presses the widget they see; so does this (win2 on #1004, R12: discover
+    // lists the hidden select, and main pressed the widget).
+    // It has to be a control of the same kind as the element — a combobox or listbox for a <select>, a checkbox or
+    // switch for a checkbox, a radio for a radio — and the hit has to be in that control itself. A control that
+    // merely shares a parent with a hidden input (a submit button, a link) is not its replacement (codex on #1004),
+    // and nor is the widget's outer wrapper, which Select2 does not open on (win2). Not an id: Select2 gives an
+    // id-less select a random token the select does not carry.
+    var kin = __dtmSameKindControls(el);
+    for (var z = 0; z < kin.length; z++) if (kin[z] === hit || __dtmContains(kin[z], hit)) return { ok: true, how: 'replacement' };
+    // A skin candidate: a layer drawn right over the element — its box inside the element's box grown by 24px or
+    // half the element's size, whichever is more — in the element's parent or grandparent, and nothing from the
+    // hit up to that wrapper has text, a name, an interactive role, or is a dialog or a label. The browser confirms
+    // it before the press (inspectHitAtPoint). The box test is what keeps a backdrop out: win2 measured a modal
+    // backdrop pressed as a skin when the app root held both it and the target (#1004, R1).
+    var er = el.getBoundingClientRect(), hr = hit.getBoundingClientRect();
+    var grow = Math.max(24, Math.max(er.width, er.height) / 2);
+    var over = hr.left >= er.left - grow && hr.top >= er.top - grow && hr.right <= er.right + grow && hr.bottom <= er.bottom + grow;
+    var wrap = __parent(el), up = 0;
+    while (wrap && up < 1 && !__dtmContains(wrap, hit)) { wrap = __parent(wrap); up++; }
+    if (over && wrap && __dtmContains(wrap, hit)) {
+      for (var n = hit; n && n !== wrap; n = __parent(n)) {
+        if (__dtmName(n) !== '' || __dtmMatches(n, __DTM_INTERACTIVE) || __dtmMatches(n, __DTM_DIALOG) || n.tagName === 'LABEL') return { ok: false, how: 'covered' };
+      }
+      return { ok: true, how: 'skin' };
+    }
+    return { ok: false, how: 'covered' };
+  }
+  function __dtmDescribe(n) {
+    if (!n || !n.tagName) return String(n);
+    var s = n.tagName.toLowerCase();
+    if (n.id) s += '#' + n.id;
+    var c = (typeof n.className === 'string' ? n.className : '').trim().split(/\\s+/).filter(Boolean).slice(0, 2);
+    if (c.length) s += '.' + c.join('.');
+    var role = n.getAttribute('role'); if (role) s += '[role=' + role + ']';
+    var name = __dtmName(n); if (name) s += ' "' + name + '"';
+    return s;
+  }
   function actNode(el) {
     const cs2 = window.getComputedStyle(el);
     const r = el.getBoundingClientRect();
-    const vis = cs2.display !== 'none' && cs2.visibility !== 'hidden' && cs2.opacity !== '0' && r.width > 0 && r.height > 0;
+    // The candidate filter's reading (internal #420: an element the accessibility tree matched is seen though the
+    // page draws it another way).
+    const vis = isVisible(el);
     // :disabled is ancestor-aware — a control inside <fieldset disabled> has
     // el.disabled === false but is functionally disabled (Codex Round 2 P2).
     let disabled;
-    try { disabled = el.matches(':disabled'); } catch (e) { disabled = !!el.disabled; }
+    try { disabled = __matches(el, ':disabled'); } catch (e) { disabled = !!el.disabled; }
     const enabled = !disabled && el.getAttribute('aria-disabled') !== 'true';
     let receivesEvents = false;
     const cx = r.left + r.width / 2;
     const cy = r.top + r.height / 2;
     if (cx >= 0 && cx < window.innerWidth && cy >= 0 && cy < window.innerHeight) {
       const hit = document.elementFromPoint(cx, cy);
-      receivesEvents = !!hit && (hit === el || el.contains(hit));
+      receivesEvents = !!hit && (hit === el || __contains(el, hit));
+    }
+    // A control a person presses through its own <label> (a 0x0 radio, an sr-only checkbox) is reached there, as
+    // browser_click's press path finds it (internal #420: listed receivesEvents:false in an ambiguity list). Shown in
+    // the list only, never the gate: a control the centre test refuses goes to the loose pass and the landing read,
+    // which presses the label; feeding this into the gate made the strict pass press the control's own 0x0 point
+    // (/code-review on #1018).
+    let reachedViaLabel = false;
+    if (!receivesEvents && el.labels) {
+      for (const lab of Array.from(el.labels)) {
+        const lr = lab.getBoundingClientRect();
+        if (lr.width === 0 || lr.height === 0) continue;
+        const lx = lr.left + lr.width / 2, ly = lr.top + lr.height / 2;
+        if (lx < 0 || ly < 0 || lx >= window.innerWidth || ly >= window.innerHeight) continue;
+        // A page that shadows closest or matches (a form control named so) must not fail the gather: the reach is
+        // then left unsaid (/code-review on #1018).
+        let how = '';
+        try { how = __dtmLandsOn(el, document.elementFromPoint(lx, ly)).how; } catch (e) { how = ''; }
+        if (how === 'own_label') { reachedViaLabel = true; break; }
+      }
+    }
+    // Outside the viewport: can scrolling bring it in? Not when it or an ancestor (across shadow roots and slots) is
+    // fixed (a collapsed drawer at left:-9999px, a web component's bottom sheet), nor when it lies before the start or
+    // past the end of what scrolls: the page, or the nearest scroll container it sits in (an app shell's
+    // main{overflow:auto}). Issue #441's e2e: the answer says "scroll it in" only where scrolling can.
+    let scrollsIntoView;
+    if (!(cx >= 0 && cx < window.innerWidth && cy >= 0 && cy < window.innerHeight)) {
+      const up = function(n) {
+        if (n.assignedSlot) return n.assignedSlot;
+        const p = __parent(n);
+        if (p) return p;
+        const rn = n.getRootNode ? n.getRootNode() : null;
+        return rn && rn !== document && rn.host ? rn.host : null;
+      };
+      // The nearest scroll container that is on screen decides (a tall dialog that scrolls, itself fixed); a fixed
+      // element or ancestor below it, or with none, cannot be scrolled to.
+      let fixed = false, box = null;
+      for (let n = el; n && n.nodeType === 1; n = up(n)) {
+        const st = window.getComputedStyle(n);
+        if (n !== el && /(auto|scroll|overlay)/.test(st.overflowY + ' ' + st.overflowX) &&
+            (n.scrollHeight > n.clientHeight || n.scrollWidth > n.clientWidth)) {
+          const nr = n.getBoundingClientRect();
+          if (nr.right > 0 && nr.bottom > 0 && nr.left < window.innerWidth && nr.top < window.innerHeight) { box = n; break; }
+        }
+        if (st.position === 'fixed') { fixed = true; break; }
+      }
+      let inRange;
+      if (box) {
+        const br = box.getBoundingClientRect();
+        const bx = r.left - br.left + box.scrollLeft, by = r.top - br.top + box.scrollTop;
+        inRange = bx + r.width > 0 && by + r.height > 0 && bx < box.scrollWidth && by < box.scrollHeight;
+      } else {
+        const de = document.documentElement;
+        const dx = r.left + window.scrollX, dy = r.top + window.scrollY;
+        inRange = dx + r.width > 0 && dy + r.height > 0 &&
+          dx < Math.max(de.scrollWidth, window.innerWidth) && dy < Math.max(de.scrollHeight, window.innerHeight);
+      }
+      scrollsIntoView = !fixed && inRange;
+    }
+    // Inside a modal dialog (its own contents, which the dialog does not block: codex on #1028).
+    let inModal;
+    if (scrollsIntoView !== undefined) {
+      try { inModal = !!__closest(el, 'dialog:modal,[aria-modal=true i]'); } catch (e) { inModal = !!__closest(el, '[aria-modal=true i]'); }
     }
     const tiRaw = el.getAttribute('tabindex');
     const ti = (tiRaw !== null && tiRaw.trim() !== '' && !isNaN(Number(tiRaw))) ? Number(tiRaw) : null;
@@ -589,10 +1470,13 @@ exports[`ADR-023 Phase 1 PR2: buildActionCandidateFactsJs — gather tail (snaps
       hasHref: el.tagName === 'A' && el.hasAttribute('href'),
       tabindex: ti,
       hasOnclick: el.hasAttribute('onclick'),
+      // internal #420 — the accessibility tree matched this element with a control role: pressable as it is.
+      axControl: !!(axOf(el) && axOf(el).control),
       cursorPointer: cs2.cursor === 'pointer',
       visible: vis,
       enabled: enabled,
       receivesEvents: receivesEvents,
+      reachedViaLabel: reachedViaLabel,
       // Role-filter match for THIS node (uses the same roleMatches predicate that
       // builds the pool, so input type is available). true when no role filter is
       // set. decideActionTarget gates the climb-resolved clickable on this so a
@@ -601,6 +1485,8 @@ exports[`ADR-023 Phase 1 PR2: buildActionCandidateFactsJs — gather tail (snaps
       // have admitted via a FARTHER role-matching ancestor — e.g. role:'button'
       // with an <a> nested in a div[role=button]).
       roleMatch: roleFilter ? roleMatches(el) : true,
+      scrollsIntoView: scrollsIntoView,
+      inModal: inModal,
       rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
     };
   }
@@ -610,7 +1496,7 @@ exports[`ADR-023 Phase 1 PR2: buildActionCandidateFactsJs — gather tail (snaps
     let node = el;
     for (let d = 0; d <= D && node; d++) {
       chain.push(actNode(node));
-      node = node.parentElement;
+      node = __parent(node);
     }
     return chain;
   }
@@ -627,7 +1513,7 @@ exports[`ADR-023 Phase 1 PR2: buildActionCandidateFactsJs — gather tail (snaps
     const lb = el.getAttribute('aria-labelledby');
     if (lb) for (const id of lb.split(/\\s+/)) { const n = document.getElementById(id); if (n) add(__textWithoutFields(n)); }
     if (el.id) { try { for (const lab of document.querySelectorAll('label[for=' + JSON.stringify(el.id) + ']')) add(__textWithoutFields(lab)); } catch (e) {} }
-    const wrapLabel = el.closest && el.closest('label');
+    const wrapLabel = el.nodeType === 1 ? __closest(el, 'label') : null;
     if (wrapLabel) add(__textWithoutFields(wrapLabel));
     let prev = el.previousElementSibling;
     let hops = 0;
@@ -640,7 +1526,7 @@ exports[`ADR-023 Phase 1 PR2: buildActionCandidateFactsJs — gather tail (snaps
   }
 
   function hintOf(el) {
-    let node = el.parentElement;
+    let node = __parent(el);
     let guard = 0;
     while (node && node !== document.body && guard < 40) {
       const r = node.getAttribute('role');
@@ -652,7 +1538,7 @@ exports[`ADR-023 Phase 1 PR2: buildActionCandidateFactsJs — gather tail (snaps
         const an = node.getAttribute('aria-label');
         return (lm + (an ? ' "' + an + '"' : '')).slice(0, 40);
       }
-      node = node.parentElement; guard++;
+      node = __parent(node); guard++;
     }
     return null;
   }
@@ -665,6 +1551,9 @@ exports[`ADR-023 Phase 1 PR2: buildActionCandidateFactsJs — gather tail (snaps
       chain: chainOf(el),
       type: classify(el),
       name: elText(el),
+      // What a candidate is listed as: the name a person reads (internal #420). name stays the identity the act
+      // gate compares, read the same way at act time.
+      shownName: __personName(el),
       role: roleAttr || null,
       ariaLabel: el.getAttribute('aria-label') || null,
       // Stable and not secret — for the by-axis fill's identity gate (buildFillActJs).
@@ -679,6 +1568,7 @@ exports[`ADR-023 Phase 1 PR2: buildActionCandidateFactsJs — gather tail (snaps
 
   return {
     total: pool.length,
+    ...(seen && { seen: seen }),
     returned: factsList.length,
     viewport: { screenX: sx, screenY: sy, dpr: dpr, monitorScale: monitorScale, chromeH: chromeH, chromeW: chromeW, innerWidth: window.innerWidth, innerHeight: window.innerHeight },
     candidates: factsList,
@@ -690,8 +1580,35 @@ exports[`ADR-023 Phase 1 PR2: buildActionCandidateFactsJs — gather tail (snaps
 exports[`ADR-023 Phase 1 PR4: buildFillActJs — by-axis fill act (snapshot) > emits the full fill-act IIFE for a representative by:ariaLabel target (snapshot) 1`] = `
 "
 (function() {
-  const root = document;
-  if (!root) return { __error: "ScopeNotFound" };
+
+  function __scopeRoots(sel) {
+    if (sel === null) return [document];
+    const docQsa = typeof Document !== 'undefined' ? Document.prototype.querySelectorAll : document.querySelectorAll;
+    const found = Array.prototype.slice.call(docQsa.call(document, sel));
+    const inSet = new Set(found);
+    const parentGet = typeof Node !== 'undefined' ? Object.getOwnPropertyDescriptor(Node.prototype, 'parentNode').get : null;
+    const parentOf = function(n) { return parentGet ? parentGet.call(n) : n.parentElement; };
+    return found.filter(function(el) {
+      for (let a = parentOf(el); a; a = parentOf(a)) if (inSet.has(a)) return false;
+      return true;
+    });
+  }
+  function __qsaIn(roots, q) {
+    const out = [];
+    for (let i = 0; i < roots.length; i++) {
+      const r = roots[i];
+      const qsa = r === document
+        ? (typeof Document !== 'undefined' ? Document.prototype.querySelectorAll : r.querySelectorAll)
+        : (typeof Element !== 'undefined' ? Element.prototype.querySelectorAll : r.querySelectorAll);
+      const list = qsa.call(r, q);
+      for (let j = 0; j < list.length; j++) out.push(list[j]);
+    }
+    return out;
+  }
+
+  // Every element the scope matches, not only the first (internal #420, win2 on #1022: "#s1, #s2" searched #s1 alone).
+  const roots = __scopeRoots(null);
+  if (roots.length === 0) return { __error: "ScopeNotFound" };
 
   const by = "ariaLabel";
   const pat = "Email address";
@@ -700,10 +1617,41 @@ exports[`ADR-023 Phase 1 PR4: buildFillActJs — by-axis fill act (snapshot) > e
   const viewportOnly = false;
   const maxN = 200;
   const offN = 0;
+  const axMark = null;
+  const axAlone = true;
 
+  // internal #420 — the element the accessibility tree matched, and its score and whether its role is a control.
+  function axOf(el) {
+    if (axMark === null) return null;
+    // The attribute holds one token per call ("<nonce>:<score>:<c>:<role>"), space-separated.
+    const toks = (el.getAttribute('data-dtm-ax') || '').split(' ');
+    for (let i = 0; i < toks.length; i++) {
+      const v = toks[i].split(':');
+      if (v[0] === axMark) return { score: parseFloat(v[1]) || 0.7, control: v[2] === 'c', role: v[3] || '' };
+    }
+    return null;
+  }
   function isVisible(el) {
     const s = window.getComputedStyle(el);
-    if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
+    if (s.display === 'none' || s.visibility === 'hidden') return false;
+    // A checkbox, radio or select the tree exposes is one a page may draw another way: iCheck's opacity: 0 input under
+    // its skin, a select a widget replaces (Choices), a 0x0 radio whose <label> is the button (MkDocs' palette
+    // toggle). It is seen when it has a box of its own or a shown label; the landing read then finds where a person
+    // presses it (the skin, the label, the widget). Any other element at opacity 0 or with no box is hidden: a
+    // honeypot text field, collapsed radios with no label (/code-review and the deep check on #1008).
+    const ax = axOf(el);
+    if (ax && ax.control && ((el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) || el.tagName === 'SELECT')) {
+      const rb = el.getBoundingClientRect();
+      if (rb.width > 0 && rb.height > 0) return true;
+      const labs = el.labels || [];
+      for (let i = 0; i < labs.length; i++) {
+        const ls = window.getComputedStyle(labs[i]);
+        const lr = labs[i].getBoundingClientRect();
+        if (ls.display !== 'none' && ls.visibility !== 'hidden' && ls.opacity !== '0' && lr.width > 0 && lr.height > 0) return true;
+      }
+      return false;
+    }
+    if (s.opacity === '0') return false;
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
   }
@@ -711,28 +1659,52 @@ exports[`ADR-023 Phase 1 PR4: buildFillActJs — by-axis fill act (snapshot) > e
     return rect.top < window.innerHeight && rect.bottom > 0 &&
            rect.left < window.innerWidth && rect.right > 0;
   }
-  function bestSelector(el) {
-    if (el.id) return '#' + CSS.escape(el.id);
+  // A selector that matches this element alone in the document, past the scan's time budget too: the one definition
+  // browser_overview shares (internal #420).
+
+  // Matches one element, and that element is el: a link's path is built from el.href, which resolves against the page,
+  // while the selector matches the attribute, so an in-page "#History" link's a[href*="/wiki/Tokyo"] matched the
+  // permalink alone (/code-review on #1012).
+  function __alone(sel, el) {
+    try { const l = document.querySelectorAll(sel); return l.length === 1 && l[0] === el; } catch (e) { return false; }
+  }
+  function __uniqueSelector(el, overdue, extra) {
+    // Past the budget an id is still tried, one query, before the path that asks nothing (/code-review on #1012).
+    if (overdue()) return el.id && __alone('#' + CSS.escape(el.id), el) ? '#' + CSS.escape(el.id) : __pathTo(el, false, overdue);
+    const tg = el.tagName.toLowerCase();
+    const tries = [];
+    if (el.id) tries.push('#' + CSS.escape(el.id));
     const name = el.getAttribute('name');
-    if (name) return el.tagName.toLowerCase() + '[name=' + JSON.stringify(name) + ']';
+    if (name) tries.push(tg + '[name=' + JSON.stringify(name) + ']');
     const aria = el.getAttribute('aria-label');
-    if (aria && aria.length < 80)
-      return el.tagName.toLowerCase() + '[aria-label=' + JSON.stringify(aria) + ']';
+    if (aria && aria.length < 80) tries.push(tg + '[aria-label=' + JSON.stringify(aria) + ']');
+    if (extra) for (const s of extra(el)) tries.push(s);
     for (const attr of ['data-testid', 'data-asin']) {
       const v = el.getAttribute(attr);
-      if (v && v.length < 60) return el.tagName.toLowerCase() + '[' + attr + '=' + JSON.stringify(v) + ']';
+      if (v && v.length < 60) tries.push(tg + '[' + attr + '=' + JSON.stringify(v) + ']');
     }
+    for (const s of tries) if (__alone(s, el)) return s;
+    return __pathTo(el, true, overdue);
+  }
+  function __pathTo(el, ask, overdue) {
     let node = el; let path = '';
-    for (let depth = 0; depth < 2 && node.parentElement; depth++) {
-      const p = node.parentElement;
+    for (let depth = 0; __parent(node); depth++) {
+      const p = __parent(node);
       const idx = Array.from(p.children).indexOf(node) + 1;
       const seg = node.tagName.toLowerCase() + ':nth-child(' + idx + ')';
       path = path ? seg + ' > ' + path : seg;
-      if (p.id) { path = '#' + CSS.escape(p.id) + ' > ' + path; break; }
+      if (p.id && __alone('#' + CSS.escape(p.id), p)) { path = '#' + CSS.escape(p.id) + ' > ' + path; break; }
       node = p;
+      if (ask && depth >= 1 && __alone(path, el)) return path;
+      if (depth >= 7 || overdue()) ask = false;
     }
-    return path || el.tagName.toLowerCase();
+    // Climbed to the top: the path is anchored to the root, so it is unique in fact. A step under <body> alone was
+    // not: a widget a script appends to <html>, outside <body>, matched the same path as one inside (/code-review on
+    // #1012).
+    return path && node === document.documentElement ? ':root > ' + path : path || el.tagName.toLowerCase();
   }
+
+  function bestSelector(el) { return __uniqueSelector(el, () => nowFn() > deadline); }
   function classify(el) {
     const tag = el.tagName.toLowerCase();
     if (tag === 'a') return 'link';
@@ -743,6 +1715,46 @@ exports[`ADR-023 Phase 1 PR4: buildFillActJs — by-axis fill act (snapshot) > e
     return 'other';
   }
   // An input's name, never its value — the one definition every CDP script shares.
+
+
+  // var, not const: spliced twice into one scope (ELEMENT_NAME_JS beside pressLandingRuleJs()), it stays valid.
+  var __NOT_TEXT = 'head, script, style, noscript, template, noembed, noframes';
+  var __scriptsRun = null;
+
+  function __matches(c, sel) { return (typeof Element !== 'undefined' ? Element.prototype.matches : c.matches).call(c, sel); }
+  function __closest(c, sel) { return (typeof Element !== 'undefined' ? Element.prototype.closest : c.closest).call(c, sel); }
+  function __contains(a, b) { return (typeof Node !== 'undefined' ? Node.prototype.contains : a.contains).call(a, b); }
+  // A document or a shadow root is not an Element: Document's or DocumentFragment's own (a document's named properties
+  // shadow too: an <img name="querySelectorAll">).
+  function __qsa(n, sel) {
+    if (typeof Document !== 'undefined' && n instanceof Document) return Document.prototype.querySelectorAll.call(n, sel);
+    if (typeof DocumentFragment !== 'undefined' && n instanceof DocumentFragment) return DocumentFragment.prototype.querySelectorAll.call(n, sel);
+    return (typeof Element !== 'undefined' ? Element.prototype.querySelectorAll : n.querySelectorAll).call(n, sel);
+  }
+  // The parent, from Node's own getter: a form whose control is named parentElement turned every walk up the tree into
+  // a loop (form → input → form…), which hung the page script (win2 on #1019). The getter is looked up once per splice.
+  var __PARENT_GET = typeof Node !== 'undefined' ? Object.getOwnPropertyDescriptor(Node.prototype, 'parentElement').get : null;
+  function __parent(n) { return __PARENT_GET ? __PARENT_GET.call(n) : n.parentElement; }
+
+  // probe: whether a browser without the scripting feature may parse a fragment to find out. Only browser_search's
+  // text axes ask for it; a name read answers that scripts run, without writing to the page (/code-review on #1016).
+  function __drawsNothing(a, probe) {
+    if (a.namespaceURI === 'http://www.w3.org/2000/svg') return true;
+    if (a.localName === 'noscript') {
+      if (__scriptsRun !== null) return __scriptsRun;
+      try {
+        const none = matchMedia('(scripting: none)').matches;
+        const on = matchMedia('(scripting: enabled)').matches || matchMedia('(scripting: initial-only)').matches;
+        if (none || on) return (__scriptsRun = !none);
+        if (!probe) return true;
+        const d = document.createElement('div'); d.innerHTML = '<noscript><i></i></noscript>';
+        return (__scriptsRun = !d.querySelector('i'));
+      } catch (e) { return true; }
+    }
+    return getComputedStyle(a).display === 'none';
+  }
+  // An element whose text the page never draws: skipped by every walker that collects an element's words.
+  function __skipsText(c) { return __matches(c, __NOT_TEXT) && __drawsNothing(c, false); }
 
   function __isMasked(el) {
     if (el.tagName === 'INPUT') {
@@ -763,18 +1775,18 @@ exports[`ADR-023 Phase 1 PR4: buildFillActJs — by-axis fill act (snapshot) > e
     if (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return true;
     // The editing host, not everything inside it: isContentEditable is true for every descendant,
     // and a draft's headings and links are named by the text the screen shows (2ゲート目 on #623).
-    if (el.isContentEditable && !(el.parentElement && el.parentElement.isContentEditable)) return true;
+    if (el.isContentEditable && !(__parent(el) && __parent(el).isContentEditable)) return true;
     const role = (el.getAttribute('role') || '').toLowerCase();
     return role === 'textbox' || role === 'searchbox';
   }
   function __textWithoutFields(node) {
-    if (node.nodeType === 1 && (__isEntry(node) || __isMasked(node))) return '';
+    if (node.nodeType === 1 && (__isEntry(node) || __isMasked(node) || __skipsText(node))) return '';
     let out = '';
     (function walk(n) {
       for (const c of n.childNodes) {
         if (out.length > 400) return;
         if (c.nodeType === 3) out += c.nodeValue;
-        else if (c.nodeType === 1 && !__isEntry(c) && !__isMasked(c)) walk(c);
+        else if (c.nodeType === 1 && !__isEntry(c) && !__isMasked(c) && !__skipsText(c)) walk(c);
       }
     })(node);
     return out.trim().replace(/\\s+/g, ' ');
@@ -810,6 +1822,67 @@ exports[`ADR-023 Phase 1 PR4: buildFillActJs — by-axis fill act (snapshot) > e
     }
     return '';
   }
+  // A control the page keeps out of the tab order and the accessibility tree (Select2's original select: tabindex -1,
+  // aria-hidden): not one a person uses; the widget drawn for it stands in.
+  function __keptFromPeople(el) { return el.getAttribute('aria-hidden') === 'true' && el.getAttribute('tabindex') === '-1'; }
+  // The control a widget stands for: a select inside it (Choices), or the select the page keeps from people just before
+  // the widget's box (Select2 puts its span after the select it hides). A search field inside the widget (Select2's
+  // multiple) is not it, nor a hidden select a script fills for another field.
+  function __standsFor(el) {
+    const inner = el.querySelector('select'); if (inner) return inner;
+    for (let a = el, d = 0; a && d < 4; a = __parent(a), d++) {
+      const prev = a.previousElementSibling;
+      if (prev && prev.tagName === 'SELECT' && __keptFromPeople(prev)) return prev;
+    }
+    return null;
+  }
+  // The widget drawn in place of a native select, the inverse of __standsFor: a combobox or listbox that holds it
+  // (Choices), or one just after it (Select2 puts its span after the select it hides). Only for a select a person does
+  // not see (hidden, no box, transparent, or kept from people): a shown select beside an unrelated widget is its own
+  // control (codex on #1024). Null when nothing stands in: an opacity:0 select laid over a styled label, with no widget,
+  // is pressed and picked as it is (/code-review on #1024).
+  function __standInFor(sel) {
+    const sr = sel.getBoundingClientRect(), scs = getComputedStyle(sel);
+    const unseen = sel.hidden || sr.width * sr.height < 4 || scs.opacity === '0' || scs.visibility === 'hidden' || __keptFromPeople(sel);
+    if (!unseen) return null;
+    const holder = __closest(sel, '[role~=combobox i],[role~=listbox i]');
+    if (holder && holder !== sel) return holder;
+    for (let a = sel, d = 0; a && d < 4; a = __parent(a), d++) {
+      const next = a.nextElementSibling;
+      if (!next) continue;
+      if (__matches(next, '[role~=combobox i],[role~=listbox i]')) return next;
+      const inner = next.querySelector ? next.querySelector('[role~=combobox i],[role~=listbox i]') : null;
+      if (inner) return inner;
+      break;
+    }
+    return null;
+  }
+  // The name a person reads for a control, to list it among others (internal #420): aria-labelledby, then aria-label,
+  // then, for a widget (a combobox or listbox), the label of the select it stands for, then the words it draws. A
+  // button "X" with aria-label "Close dialog" is "Close dialog"; Select2's box is its select's label. A field keeps its
+  // field name, never its value.
+  function __personName(el) {
+    if (__isEntry(el) || __isMasked(el)) return __fieldName(el);
+    const lb = (el.getAttribute('aria-labelledby') || '').trim();
+    if (lb) {
+      const t = lb.split(/\\s+/).map(function(id) {
+        const n = document.getElementById(id);
+        return n ? __textWithoutFields(n) : '';
+      }).filter(Boolean).join(' ');
+      if (t) return t.slice(0, 80);
+    }
+    const aria = (el.getAttribute('aria-label') || '').trim();
+    if (aria) return aria.slice(0, 80);
+    // The role as written: Chrome's tree does not read role="Combobox" as a combobox either (measured on #1017).
+    if (/^(combobox|listbox)$/.test(el.getAttribute('role') || '')) {
+      // The select's own name, by the same rule as any field's: aria-labelledby, aria-label, then its <label>
+      // (/code-review on #1017: a select named by aria-label lent nothing).
+      const inner = __standsFor(el);
+      const t = inner ? __fieldName(inner) : '';
+      if (t) return t;
+    }
+    return __elText(el);
+  }
   function __elText(el) {
     // A <select>'s text is its options, which the page wrote; it keeps the name it had.
     if (el.tagName === 'SELECT' && !__isMasked(el)) return (el.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 80);
@@ -843,14 +1916,43 @@ exports[`ADR-023 Phase 1 PR4: buildFillActJs — by-axis fill act (snapshot) > e
   function record(el, score, by) {
     const prev = matchScore.get(el) || 0;
     if (score > prev) { matchScore.set(el, score); matchedByMap.set(el, by); }
+    // The DOM's more specific word for an equal score: a native button the tree also found is 'roleImplicit'
+    // (/code-review on #1011).
+    else if (score === prev && by === 'roleImplicit') matchedByMap.set(el, by);
     if (!pushed.has(el)) { candidates.push(el); pushed.add(el); }
   }
 
-  const all = root.querySelectorAll('*');
+  const all = __qsaIn(roots, '*');
   let candidates = [];
+  // Text the page never draws (DRAWS_NOTHING_JS in _element-name-js.ts): the text axes leave it out, visibleOnly or not
+  // (win2 on #1011: by:'text' with visibleOnly:false listed Amazon's <script> JSON). Text a hidden ancestor hides is
+  // hidden text, which visibleOnly decides. A search scoped into one of them (scope:'head') is answered as asked.
+  function notDrawnText(el) {
+    for (let a = __closest(el, __NOT_TEXT); a; a = __parent(a) ? __closest(__parent(a), __NOT_TEXT) : null) {
+      if (roots.some(function(r) { return a === r || __contains(a, r); })) return false;
+      if (__drawsNothing(a, true)) return true;
+    }
+    return false;
+  }
 
-  if (by === 'selector') {
-    const selectorMatches = Array.from(root.querySelectorAll(pat));
+  if (axMark !== null) {
+    // internal #420 — by:'role' / by:'ariaLabel' from the browser's accessibility tree, marked before this gather.
+    // First, so equal scores keep the tree's document order (a result's place is what results[0] means).
+    const marked = __qsaIn(roots, '[data-dtm-ax]');
+    for (let i = 0; i < marked.length; i++) {
+      const ax = axOf(marked[i]);
+      if (ax) record(marked[i], ax.score, by);
+    }
+  }
+
+  // browser_search adds the DOM reading to the tree's marks: what it found before stays found (a hidden element the
+  // tree leaves out, a control under a misused aria-hidden, a node a re-render replaced after the marking), and an
+  // element both found keeps the higher score. The action resolver takes the tree's answer alone (axAlone), and reads
+  // the DOM only when the tree's answer is empty (resolveBrowserActionTarget).
+  if (axMark !== null && axAlone) {
+    // the tree's answer alone
+  } else if (by === 'selector') {
+    const selectorMatches = __qsaIn(roots, pat);
     for (let i = 0; i < selectorMatches.length; i++) {
       if (overBudget(i)) { aborted = true; break; }
       record(selectorMatches[i], 1.0, 'selector');
@@ -868,7 +1970,7 @@ exports[`ADR-023 Phase 1 PR4: buildFillActJs — by-axis fill act (snapshot) > e
       if (!direct) continue;
       const hay = cs ? direct : direct.toLowerCase();
       // What the page masks is not matched: a hit on hidden text would answer what the text says.
-      if (!hay.includes(needle) || __isMasked(el)) continue;
+      if (!hay.includes(needle) || __isMasked(el) || notDrawnText(el)) continue;
       if (hay === needle) record(el, 1.0, 'text');
       else record(el, 0.8, 'text');
     }
@@ -881,7 +1983,7 @@ exports[`ADR-023 Phase 1 PR4: buildFillActJs — by-axis fill act (snapshot) > e
       if (overBudget(i++)) { aborted = true; break; }
       const direct = Array.from(el.childNodes).filter(n => n.nodeType === 3).map(n => n.textContent || '').join('').trim();
       if (!direct) continue;
-      if (re.test(direct) && !__isMasked(el)) record(el, 0.9, 'regex');
+      if (re.test(direct) && !__isMasked(el) && !notDrawnText(el)) record(el, 0.9, 'regex');
     }
   } else if (by === 'role') {
     const needle = cs ? pat : pat.toLowerCase();
@@ -893,9 +1995,9 @@ exports[`ADR-023 Phase 1 PR4: buildFillActJs — by-axis fill act (snapshot) > e
       if (cmp === needle) record(el, 0.75, 'role');
     }
     // Implicit roles — score slightly higher because they're guaranteed by tag.
-    if (!aborted && needle === 'button')  for (const el of root.querySelectorAll('button')) record(el, 0.85, 'roleImplicit');
-    if (!aborted && needle === 'link')    for (const el of root.querySelectorAll('a[href]')) record(el, 0.85, 'roleImplicit');
-    if (!aborted && needle === 'heading') for (const el of root.querySelectorAll('h1,h2,h3,h4,h5,h6')) record(el, 0.85, 'roleImplicit');
+    if (!aborted && needle === 'button')  for (const el of __qsaIn(roots, 'button')) record(el, 0.85, 'roleImplicit');
+    if (!aborted && needle === 'link')    for (const el of __qsaIn(roots, 'a[href]')) record(el, 0.85, 'roleImplicit');
+    if (!aborted && needle === 'heading') for (const el of __qsaIn(roots, 'h1,h2,h3,h4,h5,h6')) record(el, 0.85, 'roleImplicit');
   } else if (by === 'ariaLabel') {
     const needle = cs ? pat : pat.toLowerCase();
     let i = 0;
@@ -940,6 +2042,11 @@ exports[`ADR-023 Phase 1 PR4: buildFillActJs — by-axis fill act (snapshot) > e
   // cap so total/candidates reflect the role-filtered pool (plan §S4 role combine).
   const roleFilter = null;
   function roleMatches(el) {
+    // internal #420 — an element the accessibility tree matched passes on the role the browser computed, or on the
+    // attribute reading below, as before #1008 (role:'textbox' still takes a search field, a searchbox, by its name);
+    // the computed role adds to the attribute reading, it does not narrow it (/code-review on #1008).
+    const axr = axOf(el);
+    if (axr && axr.role === roleFilter) return true;
     const explicit = (el.getAttribute('role') || '').toLowerCase();
     if (explicit === roleFilter) return true;
     const tg = el.tagName.toLowerCase();
@@ -966,11 +2073,62 @@ exports[`ADR-023 Phase 1 PR4: buildFillActJs — by-axis fill act (snapshot) > e
     let node = el;
     for (let d = 0; node && d <= D; d++) {
       if (roleMatches(node)) return true;
-      node = node.parentElement;
+      node = __parent(node);
     }
     return false;
   }
-  const pool = roleFilter ? filtered.filter(function(e) { return roleMatchesChain(e.el); }) : filtered;
+  let pool = roleFilter ? filtered.filter(function(e) { return roleMatchesChain(e.el); }) : filtered;
+  // What an empty pool left out, for its answer (internal #420): it is not "nothing matches" when every match was
+  // hidden, of another role, or the scan stopped early (/code-review on the zero-match answer). Each match is counted
+  // on both tests, and the answer states the counts only, not what would make a match pressable. Counted only for an
+  // empty pool.
+  let seen = null;
+  if (pool.length === 0) {
+    const shown = new Set(filtered.map(function(e) { return e.el; }));
+    let hidden = 0, offRole = 0;
+    for (let i = 0; i < candidates.length; i++) {
+      if (!shown.has(candidates[i])) hidden++;
+      if (roleFilter && !roleMatchesChain(candidates[i])) offRole++;
+    }
+    // While a modal <dialog> is open, the browser's tree leaves out the page behind it (ignoredReasons
+    // activeModalDialog: no name, no role), so by:'role' and by:'ariaLabel' cannot find a match there. The top modal
+    // dialog holds the focus (the rest of the page is inert), so it is found from the focused element, through open
+    // shadow roots and slots (a web component's dialog), and a lower dialog of two stacked ones is behind it. In a
+    // shadow root, its outermost host stands for it. Said when part of what was searched lies outside it; with the focus in no
+    // modal dialog, a single one open on the page stands for it, and otherwise nothing is said.
+    let behindModal = false;
+    if (by === 'role' || by === 'ariaLabel') {
+      try {
+        // From Document's and ShadowRoot's own getters: a page's <img name="activeElement"> shadows document's (/code-review).
+        const docAct = Object.getOwnPropertyDescriptor(Document.prototype, 'activeElement').get;
+        const srAct = Object.getOwnPropertyDescriptor(ShadowRoot.prototype, 'activeElement').get;
+        const actGet = function(n) { return n === document ? docAct.call(n) : srAct.call(n); };
+        const pnGet = Object.getOwnPropertyDescriptor(Node.prototype, 'parentNode').get;
+        // The composed tree: an element slotted into a shadow root's dialog climbs through its slot (/code-review).
+        const slotGet = Object.getOwnPropertyDescriptor(Element.prototype, 'assignedSlot').get;
+        let a = actGet(document);
+        while (a && a.shadowRoot && actGet(a.shadowRoot)) a = actGet(a.shadowRoot);
+        let top = null;
+        for (let n = a; n; ) {
+          if (!top && n.nodeType === 1 && n.tagName === 'DIALOG' && __matches(n, ':modal')) top = n;
+          const p = (n.nodeType === 1 && slotGet.call(n)) || pnGet.call(n);
+          if (p && p.nodeType === 11 && p.host) { if (top) top = p.host; n = p.host; } else n = p;
+        }
+        if (top === null) {
+          const modals = Document.prototype.querySelectorAll.call(document, 'dialog:modal');
+          if (modals.length === 1) top = modals[0];
+        }
+        behindModal = top !== null && roots.some(function(r) { return !__contains(top, r); });
+      } catch (e) { /* a browser without :modal, or no DOM: not said */ }
+    }
+    seen = { matched: candidates.length, hidden: hidden, offRole: offRole, cut: aborted };
+    if (behindModal) seen.behindModal = true;
+  }
+  // internal #420 — a control with an equal accessible name wins over names containing it, among the matches seen and
+  // of the role asked for. Only a control: a heading or a section named exactly so stays beside the field whose name
+  // contains it, so the field is still found (/code-review on #1008).
+  function axExactControl(e) { const a = axOf(e.el); return !!a && a.score >= 0.95 && a.control; }
+  if (axMark !== null && pool.some(axExactControl)) pool = pool.filter(axExactControl);
   const top = pool.slice(0, N);
   // ── ADR-023 Phase 1 PR4: by-axis fill ACT (deterministic re-gather + index). ──
   // IDENTITY GATE (Codex P1): the re-gather assumes the DOM is unchanged since the
@@ -995,7 +2153,7 @@ exports[`ADR-023 Phase 1 PR4: buildFillActJs — by-axis fill act (snapshot) > e
     return { ok: false, error: 'identity_changed', detail: 'signature' };
   }
   let el = matched;
-  for (let d = 0; d < 0 && el; d++) el = el.parentElement;
+  for (let d = 0; d < 0 && el; d++) el = __parent(el);
   if (!el) return { ok: false, error: 'resolved_element_lost' };
 
   const tag = el.tagName;
@@ -1007,10 +2165,217 @@ exports[`ADR-023 Phase 1 PR4: buildFillActJs — by-axis fill act (snapshot) > e
   const isTextInput = tag === 'INPUT' && !/^(button|submit|reset|checkbox|radio|range|color|file|image|hidden)$/.test(ty);
   const isTextArea = tag === 'TEXTAREA';
   const isEditable = el.isContentEditable === true;
-  if (!isTextInput && !isTextArea && !isEditable) {
-    return { ok: false, error: 'not_fillable', tag: tag.toLowerCase() + (ty ? '[type=' + ty + ']' : '') };
+  // A native <select> is set as the selector road sets it, by the same pick rule (the user's decision on #1024's
+  // follow-up: the by-axis call takes it in one step, not three). Refusals come back as selectError, untouched.
+  if (tag === 'SELECT') {
+
+  function __pickOption(el, want) {
+    const dis = function(n) { try { return Element.prototype.matches.call(n, ':disabled'); } catch (e) { return !!n.disabled; } };
+    // :disabled also covers a <fieldset disabled> around it and a disabled optgroup (/code-review on #1024).
+    if (dis(el)) return { error: 'select_disabled' };
+    if (__standInFor(el)) return { error: 'select_unseen' };
+    if (el.multiple) return { error: 'select_multiple' };
+    const opts = Array.prototype.slice.call(el.options);
+    const w = String(want), wt = w.trim();
+    const byValue = [], byText = [];
+    opts.forEach(function(o, i) {
+      if (o.value === w) byValue.push(i);
+      if (wt !== '' && ((o.label || o.text || '').trim() === wt)) byText.push(i);
+    });
+    if (byValue.length > 1) return { error: 'option_value_repeats' };
+    let idx = -1;
+    if (byValue.length === 1) {
+      // Any other option showing that text makes it ambiguous, also when the value's own option shows it too (codex
+      // on #1024: value "Same" beside another option shown "Same").
+      if (byText.some(function(i) { return i !== byValue[0]; })) return { error: 'option_ambiguous' };
+      idx = byValue[0];
+    } else if (byText.length === 1) idx = byText[0];
+    else return { error: byText.length > 1 ? 'option_text_repeats' : 'no_such_option' };
+    const o = opts[idx];
+    if (dis(o)) return { error: 'option_disabled' };
+    // A hidden option is one a person never sees to pick (a "Choose…" placeholder with hidden).
+    if (o.hidden || getComputedStyle(o).display === 'none') return { error: 'no_such_option' };
+    return { idx: idx, opt: o };
+  }
+  // Set the picked option and read it back, the one write both roads use (/code-review on #1025: two copies drifted).
+  // Focus first, as a person's pick; then the pick again, since a focus handler can rebuild the list or change the
+  // option (refused, unset, unless it picks the same option); the mask read after focus too, as the text road does.
+  function __setPickedOption(el, pk, maskedBefore, want) {
+    // A select a person could not reach (behind a modal dialog, under inert) is not changed, as a text field is not,
+    // and is not focused first (internal #420). __typingRefused is FILL_KIND_JS's: every caller splices it.
+    const refused = __typingRefused(el);
+    if (refused) return { ok: false, typingRefused: refused };
+    el.focus();
+    // Again once focused: its focus handler can open a modal dialog.
+    const refusedAfterFocus = __typingRefused(el);
+    if (refusedAfterFocus) return { ok: false, typingRefused: refusedAfterFocus };
+    // The whole pick again, after focus: a handler can rebuild the list, change the option's value or disable it
+    // (codex on #1025). Written only when it still picks the same option.
+    const again = __pickOption(el, want);
+    if (again.error) return { ok: false, selectError: again.error };
+    if (again.opt !== pk.opt) return { ok: false, selectError: 'options_changed' };
+    const idx = again.idx;
+    const maskedAfterFocus = __isMasked(el);
+    const chosen = pk.opt.value;
+    if (el.selectedIndex !== idx) {
+      const sd = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'selectedIndex');
+      if (sd && sd.set) sd.set.call(el, idx); else el.selectedIndex = idx;
+      el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    const masked = maskedBefore || maskedAfterFocus || __isMasked(el);
+    return { ok: true, actual: masked ? undefined : (el.value || '').slice(0, 100), actualWithheld: masked || undefined,
+      fullActualLen: (el.value || '').length, fullMatches: el.value === chosen, chose: masked ? undefined : chosen, select: true };
   }
 
+    const pk = __pickOption(el, "user@example.com");
+    if (pk.error) return { ok: false, selectError: pk.error };
+    return __setPickedOption(el, pk, __isMasked(el), "user@example.com");
+  }
+
+  function __fillKind(el, axRole) {
+    const tag = el.tagName;
+    const ty = (el.getAttribute('type') || '').toLowerCase();
+    const roleToks = (el.getAttribute('role') || '').toLowerCase().split(/\\s+/).filter(Boolean);
+    if (axRole) roleToks.push(axRole);
+    const hasRole = function(r) { return roleToks.indexOf(r) >= 0; };
+    const popup = (el.getAttribute('aria-haspopup') || '').toLowerCase();
+    if (hasRole('option') || hasRole('menuitem') || hasRole('menuitemradio') || hasRole('menuitemcheckbox')) return 'option';
+    if (tag === 'INPUT' && /^(checkbox|radio)$/.test(ty) || hasRole('checkbox') || hasRole('radio') || hasRole('switch')) return 'toggle';
+    if (hasRole('combobox') || popup === 'listbox') return 'widget';
+    if (__closest(el, '[role~=combobox i],[aria-haspopup=listbox i]')) return 'widget';
+    // The box around a widget's own input (Ant Design's .ant-select-selector): a choice widget when the one control
+    // inside it is that combobox, not a form that holds one among others (win2 on #1027, R5b).
+    const W = '[role~=combobox i],[aria-haspopup=listbox i]';
+    const inner = Array.prototype.slice.call(__qsa(el, 'input,select,textarea,button,[contenteditable],' + W));
+    let one = null;
+    if (inner.length > 0 && inner.every(function(n) {
+      const c = __matches(n, W) ? n : __closest(n, W);
+      if (!c || c === el || !__contains(el, c)) return false;
+      // The outermost widget inside the box: one widget, not two side by side.
+      let top = c;
+      for (let up = __parent(c); up && up !== el; up = __parent(up)) if (__matches(up, W)) top = up;
+      if (one === null) one = top;
+      return one === top;
+    })) return 'widget';
+    if (hasRole('textbox') || hasRole('searchbox')) return 'textlike';
+    return 'other';
+  }
+  function __choiceInput(el, axRole) {
+    // Read-only natively, only to assistive technology (a widget that blocks keys in script), or an input that asks for
+    // no keyboard inside a choice widget (Vuetify 3's v-select: inputmode=none, the combobox on the field around it,
+    // win2 on #1027, R2).
+    const ro = el.readOnly === true || (el.getAttribute('aria-readonly') || '').toLowerCase() === 'true' ||
+      (el.getAttribute('inputmode') || '').toLowerCase() === 'none';
+    return el.tagName === 'INPUT' && ro && __fillKind(el, axRole) === 'widget';
+  }
+  // Whether a person could type into el, by what the page's structure says (internal #420): null when nothing stops
+  // them, else why. Facts only, none that waits on a page's focus handler (read-only, a field that hands focus on: not
+  // judged here). Disabled (itself or by a <fieldset disabled>); a native control not shown; inside a part of the page
+  // marked inert (an ancestor's inert attribute, across shadow roots: booking.com's sign-in prompt); outside the top
+  // modal <dialog> while one is open. The top dialog is found from the focus, as #1031's note finds it: down open shadow
+  // roots, then up the composed tree; else the one open modal dialog of the document or an open shadow root (a closed
+  // one's is not seen, nor an inert part of a closed shadow root around a slotted field; with several and the focus in
+  // none, only outside all of them is known). The getters and querySelectorAll
+  // are the prototypes': a page's <img name="activeElement"> shadows document.activeElement.
+  function __typingRefused(el) {
+    let off = false;
+    try { off = el.disabled === true || __matches(el, ':disabled'); } catch (e) { }
+    if (off) return { why: 'disabled' };
+    const tag = el.tagName;
+    // Not shown: checkVisibility where Chrome has it (display:none, visibility hidden or collapse, inside a closed
+    // <details> or content-visibility:hidden), else no box or visibility other than visible.
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+      try {
+        // checkVisibilityCSS is the option's older name (Chrome before 121); the style read covers a Chrome that knows
+        // neither.
+        const unseen = (typeof el.checkVisibility === 'function'
+          ? !el.checkVisibility({ visibilityProperty: true, checkVisibilityCSS: true })
+          : el.getClientRects().length === 0) || getComputedStyle(el).visibility !== 'visible';
+        if (unseen || (tag === 'INPUT' && (el.getAttribute('type') || '').toLowerCase() === 'hidden')) return { why: 'not_shown' };
+      } catch (e) { }
+    }
+    const getter = function(C, k) {
+      if (typeof C === 'undefined') return null;
+      const d = Object.getOwnPropertyDescriptor(C.prototype, k);
+      return d && d.get ? d.get : null;
+    };
+    const D = typeof Document !== 'undefined' ? Document : undefined;
+    const docAct = getter(D, 'activeElement');
+    const srAct = getter(typeof ShadowRoot !== 'undefined' ? ShadowRoot : undefined, 'activeElement');
+    const srGet = getter(typeof Element !== 'undefined' ? Element : undefined, 'shadowRoot');
+    const slotGet = getter(typeof Element !== 'undefined' ? Element : undefined, 'assignedSlot');
+    // The composed parent: the assigned slot, the parent, or the host of the shadow root it sits in.
+    const up = function(n) {
+      const slot = n.nodeType === 1 && slotGet ? slotGet.call(n) : null;
+      if (slot) return slot;
+      const p = __parent(n);
+      if (p) return p;
+      const root = typeof Node !== 'undefined' ? Node.prototype.getRootNode.call(n) : (n.getRootNode ? n.getRootNode() : null);
+      return root && root.nodeType === 11 && root.host ? root.host : null;
+    };
+    // The walks end at the document; the cap only guards against a page that loops its parent getters.
+    const CAP = 100000;
+    const within = function(n, box) { for (let d = 0; n && d < CAP; d++, n = up(n)) if (n === box) return true; return false; };
+    let a = docAct ? docAct.call(document) : document.activeElement;
+    for (let r = a && (srGet ? srGet.call(a) : a.shadowRoot); r && (srAct ? srAct.call(r) : r.activeElement); r = a && (srGet ? srGet.call(a) : a.shadowRoot)) {
+      a = srAct ? srAct.call(r) : r.activeElement;
+    }
+    const docGet = function(k) { const g = getter(D, k); return g ? g.call(document) : document[k]; };
+    const blocked = function(why) {
+      const at = a && a !== docGet('body') && a !== docGet('documentElement') ? a : null;
+      // The name is the page's to break (an <img name="getElementById">): the refusal stands without it.
+      let name = '';
+      try { name = at ? __personName(at) : ''; } catch (e) { }
+      return { why: why, focusAt: at ? { name: name, tag: String(at.localName).toLowerCase() } : null };
+    };
+    const hasAttr = typeof Element !== 'undefined' ? Element.prototype.hasAttribute : null;
+    // Up to the first inert ancestor, but not past an open modal dialog: a modal dialog is not made inert by an inert
+    // ancestor (measured: its field takes focus inside an inert <main>; codex on #1036).
+    for (let n = el, d = 0; n && d < CAP; d++, n = up(n)) {
+      if (n.nodeType === 1 && (hasAttr ? hasAttr.call(n, 'inert') : n.hasAttribute('inert'))) return blocked('inert');
+      let openModal = false;
+      try { openModal = n.nodeType === 1 && String(n.localName).toLowerCase() === 'dialog' && __matches(n, ':modal'); } catch (e) { }
+      if (openModal) break;
+    }
+    let top = null;
+    for (let n = a, d = 0; n && d < CAP; d++, n = up(n)) {
+      let modal = false;
+      try { modal = n.nodeType === 1 && String(n.localName).toLowerCase() === 'dialog' && __matches(n, ':modal'); } catch (e) { }
+      if (modal) { top = n; break; }
+    }
+    if (top) return within(el, top) ? null : blocked('behind_modal');
+    // Open modal dialogs: the document's, and those in open shadow roots (a component's dialog, focus elsewhere). A
+    // closed shadow root's is not seen.
+    let modals = [];
+    try {
+      const qsa = function(root, sel) { return Array.prototype.slice.call(D && root === document ? D.prototype.querySelectorAll.call(document, sel) : root.querySelectorAll(sel)); };
+      const roots = [document];
+      for (let i = 0; i < roots.length; i++) {
+        modals = modals.concat(qsa(roots[i], 'dialog:modal'));
+        qsa(roots[i], '*').forEach(function(n) { const r = srGet ? srGet.call(n) : n.shadowRoot; if (r) roots.push(r); });
+      }
+    } catch (e) { }
+    if (modals.length === 1) return within(el, modals[0]) ? null : blocked('behind_modal');
+    // Several open and the focus in none of them: outside all of them is behind one.
+    if (modals.length > 1 && !modals.some(function(m) { return within(el, m); })) return blocked('behind_modal');
+    return null;
+  }
+
+  const ax = typeof axOf === 'function' ? axOf(el) : null;
+  const axRole = ax && ax.role ? ax.role : null;
+  // What it is, for the next steps (internal #420): an option, a toggle, a choice widget that opens a list, something
+  // named a text field, or anything else (FILL_KIND_JS). A list shown as it is never resolves: its options are what a
+  // press takes (#1008). A read-only input that is a choice widget takes no text either, before focus moves.
+  if ((!isTextInput && !isTextArea && !isEditable) || __choiceInput(el, axRole)) {
+    // A native select never reaches here: it is set above, or refused by the pick rule.
+    return { ok: false, error: 'not_fillable', tag: tag.toLowerCase() + (ty ? '[type=' + ty + ']' : ''), kind: __fillKind(el, axRole), readOnlyChoice: __choiceInput(el, axRole) || undefined };
+  }
+
+  // A field a person could not reach (disabled, not shown, under inert, outside an open modal dialog) is not written,
+  // nor focused first (internal #420).
+  const refused = __typingRefused(el);
+  if (refused) return { ok: false, typingRefused: refused };
   // Read before any page handler runs: one can replace the element, and a detached element has no
   // computed style left to show that it was masked (PR 側 codex on #623).
   const maskedBefore = __isMasked(el);
@@ -1020,6 +2385,11 @@ exports[`ADR-023 Phase 1 PR4: buildFillActJs — by-axis fill act (snapshot) > e
   // mask (PR 側 codex on #623's 122185e). browser_fill by selector focuses in an evaluate of its own
   // before its first read, so this is the road that needed it.
   const maskedAfterFocus = __isMasked(el);
+  // A page can make it read-only as it takes focus: nothing is written, and the answer says focus moved.
+  if (__choiceInput(el, axRole)) return { ok: false, error: 'not_fillable', tag: tag.toLowerCase() + (ty ? '[type=' + ty + ']' : ''), kind: 'widget', readOnlyChoice: true, afterFocus: true };
+  // ...and again once focus has arrived: its focus handler can open a modal dialog, which typing would then go to.
+  const refusedAfterFocus = __typingRefused(el);
+  if (refusedAfterFocus) return { ok: false, typingRefused: refusedAfterFocus };
   const val = "user@example.com";
   if (isTextInput || isTextArea) {
     if (typeof el.select === 'function') el.select();

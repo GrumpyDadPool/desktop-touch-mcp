@@ -4,7 +4,8 @@ import { z } from "zod";
 import { createHash, randomBytes } from "node:crypto";
 import { ok, buildDesc } from "./_types.js";
 import type { ToolResult } from "./_types.js";
-import { failWith, failCode } from "./_errors.js";
+import { failWith, failCode, getSuggestsForCode } from "./_errors.js";
+import { hwnd32, sameHwnd } from "../engine/receiver-facts.js";
 import { coercedBoolean, coercedBooleanWithDefault } from "./_coerce.js";
 import {
   enumWindowsInZOrder,
@@ -12,6 +13,9 @@ import {
   getProcessIdentityByPid,
   getWindowProcessId,
   getWindowClassName,
+  readForegroundHwnd,
+  getWindowTitleW,
+  isExcludedWindowHandle,
   type WindowZInfo,
 } from "../engine/win32.js";
 import { logResolve, logDispatchSink, appendTopologyWarnings } from "./_resolve-log.js";
@@ -23,6 +27,9 @@ import { TERMINAL_PROCESS_RE } from "../utils/terminal-process.js";
 import {
   canInjectViaPostMessage,
   postCharsToHwnd,
+  writeConsoleInputViaHelper,
+  ctrlCNotAlone,
+  CTRL_C_ALONE_HINT,
   postEnterToHwnd,
   isBgAutoEnabled,
   injectViaForegroundFlash,
@@ -34,10 +41,19 @@ import { parsePaneId, wtPaneTitleOf, WT_PANE_ID_SCHEMA_MAX } from "../engine/key
 import { detectFocusLoss } from "./_focus.js";
 import { scanSinceMarkerNormEnd } from "./_since-marker.js";
 import { getTextViaTextPattern } from "../engine/uia-bridge.js";
-import { recognizeWindow, ocrWordsToLines, detectOcrLanguage } from "../engine/ocr-bridge.js";
+import { activeHwnd, wtAfterFocus, wtBeforeFocus, wtCheckDeps, type WtGuardRefusal } from "./_wt-foreground-paste.js";
+import {
+  type WtTab,
+  isWindowsTerminal,
+  readWtTab,
+  wtRefusalSentence,
+  type WtRefusal,
+} from "./_wt-terminal-checks.js";
+import { recognizeWindow, ocrWordsToLines, detectOcrLanguage, ocrLanguageWarning } from "../engine/ocr-bridge.js";
 import { stripAnsi, tailLines } from "../engine/ansi.js";
 import {
   observeTarget,
+  handleObservationKey,
   buildCacheStateHints,
   toTargetHints,
   type InvalidationReason,
@@ -123,11 +139,16 @@ export const terminalSendSchema = {
   input: z.string().max(10000).describe("Text to send (max 10,000 chars)."),
   method: z.enum(["auto", "background", "foreground", "foreground_flash"]).default("auto").describe(
     "Input routing channel. " +
-    "'auto' defaults to background (WM_CHAR) when the target is a known terminal class " +
-    "(Windows Terminal / cmd / PowerShell / conhost) so user-side focus changes mid-stream " +
+    "'auto' defaults to background (WM_CHAR) when the target is a classic console " +
+    "(cmd / PowerShell / conhost) so user-side focus changes mid-stream " +
     "cannot divert keystrokes. DTM_BG_AUTO=1 enables BG globally; 'auto' falls back to " +
-    "foreground for non-terminal targets. " +
-    "'background' forces WM_CHAR injection (no focus change). " +
+    "foreground for other targets, Windows Terminal included (it takes no background input): " +
+    "the foreground is taken without asking, and Windows Terminal is refused (WindowsTerminalTargetUnsafe, " +
+    "nothing typed, context.detail) when its selected tab is split, not a terminal, unreadable, changes " +
+    "while it comes forward or is the tab the client runs in, when its pane does not take the focus, or when this " +
+    "server cannot read its tabs at all. " +
+    "'background' forces WM_CHAR injection (no focus change); to a classic console the text goes in as key " +
+    "presses, where U+0003 is Ctrl+C (a send of its own: the command first, then U+0003 alone) and U+0001-U+001A are Ctrl+letter. " +
     "'foreground' forces the current behavior (SetForegroundWindow + clipboard paste). " +
     "'foreground_flash' (ADR-013 Option E) is an explicit opt-in 妥協 BG path for Windows " +
     "Terminal: temporarily steals foreground (~50-80ms), pastes via clipboard, sends Ctrl+V " +
@@ -139,8 +160,8 @@ export const terminalSendSchema = {
     "Split long input into chunks of this many characters in background mode to prevent " +
     "terminal input queue saturation. Default 100. Only applies when method results in background."
   ),
-  pressEnter: coercedBooleanWithDefault(true).describe("Press Enter after typing (default true)."),
-  focusFirst: coercedBooleanWithDefault(true).describe("Focus the terminal before sending (default true)."),
+  pressEnter: coercedBooleanWithDefault(true).describe("Press Enter after typing (default true). When pasted into Windows Terminal, a trailing newline is sent as this Enter."),
+  focusFirst: coercedBooleanWithDefault(true).describe("Focus the terminal before sending (default true). false sends to the window already in front, and only when that window is this terminal (else TerminalNotInFront)."),
   restoreFocus: coercedBooleanWithDefault(true).describe("Restore the previously-focused window after sending (default true)."),
   preferClipboard: coercedBooleanWithDefault(true).describe("Paste the input from the clipboard instead of typing it — safe for long text and not run through IME conversion (does not help while an IME composition is already in progress: the paste keystroke is consumed by the IME and nothing arrives, though the call still answers ok; hints.clipboard.imeOpen says when the IME was on at the paste). Your clipboard is replaced for the duration of the call and put back afterwards, but the restore is skipped when another process wrote to the clipboard first, when its contents are too large for an addon-less build to carry back, or when saving it failed; hints.clipboard reports which backend served the paste and whether the restore ran. Default true."),
   pasteKey: z.enum(["auto", "ctrl+v", "ctrl+shift+v"]).default("auto").describe("Paste key combo. 'auto' picks ctrl+shift+v for WSL/bash/mintty/wezterm/alacritty, ctrl+v elsewhere. Only used when preferClipboard=true."),
@@ -359,6 +380,22 @@ export function isSecretInputPrompt(baselineRaw: string | null): boolean {
 }
 
 /**
+ * `input` in pieces of `size` UTF-16 units for the chunked WM_CHAR send, a CRLF never split across two:
+ * to a console each half would be its own Enter (internal #325).
+ */
+export function chunkWholeLineBreaks(input: string, size: number): string[] {
+  const out: string[] = [];
+  let i = 0;
+  while (i < input.length) {
+    let next = Math.min(i + size, input.length);
+    if (input[next - 1] === "\r" && input[next] === "\n") next++;
+    out.push(input.slice(i, next));
+    i = next;
+  }
+  return out;
+}
+
+/**
  * Static gate for routing a conhost `action=send` through the atomic native
  * console-paste (`pasteIntoConsoleNoFocus`, WM_COMMAND 0xFFF1) instead of the
  * chunked WM_CHAR loop.
@@ -550,7 +587,12 @@ export function generateExitNonce(): string {
  * epilogue after an unterminated quote / here-doc / line continuation would be
  * swallowed by the open construct instead of executing.
  */
-export function buildExitCommand(input: string, shell: ExitShell, nonce: string): string {
+export function buildExitCommand(
+  input: string,
+  shell: ExitShell,
+  nonce: string,
+  opts: { oneLine?: boolean } = {},
+): string {
   const head = EXIT_TOKEN_HEAD;
   const tail = EXIT_TOKEN_TAIL_PREFIX + nonce;
   if (shell === "bash") {
@@ -558,6 +600,28 @@ export function buildExitCommand(input: string, shell: ExitShell, nonce: string)
     // The TRAILING `|` is a terminator: parseExitSentinel requires it so a
     // multi-digit code (e.g. 127) cannot match mid-render as `1` (Codex P2).
     return `${input}\n__dtmcp_rc=$?; printf '%s%s|%d|\\n' '${head}' "${tail}" "$__dtmcp_rc"`;
+  }
+  // internal #374, `oneLine` (Windows Terminal): after a multi-line paste, PSReadLine drops the first
+  // Enter, whenever it comes, so the epilogue line stayed on the prompt and every run timed out (win2
+  // spike, internal 0e65af88: three lines left the third 5/5, joined with `; ` ran 5/5). There the
+  // command goes on one line. The input runs inside `try`: on one line a terminating error (`throw`,
+  // -ErrorAction Stop) would skip the rest of the line, epilogue included (gate 2 on #942), and `try`
+  // runs in the caller's scope. The epilogue is the `finally`, so a top-level `return` in the input,
+  // which `catch` does not see, still reports (PR codex on #942). `$?` after the input is its last pipeline's status, as after a newline.
+  // `<#S…#>` / `<#E…#>` mark the two ends of the echo, which wraps in a narrow window: stripExitArtifacts
+  // drops the rows between them. Not for an input with a line break or a `#` (a comment would swallow
+  // the rest of the line), or ending in a backtick once trailing `;` are trimmed (it would escape the
+  // joining `;`): those keep the multi-line form below. A parse error in the input times out on this
+  // form, as every command did in Windows Terminal before.
+  const body = input.replace(/[\s;]+$/, "");
+  // The stop-parsing token `--%` passes the rest of the line to the native command, `;` included, so the
+  // epilogue would become its arguments and change the command (PR codex on #942): multi-line form.
+  if (opts.oneLine && !/[\r\n#]/.test(input) && !input.includes("--%") && !body.endsWith("`") && body !== "") {
+    return (
+      `<#S${nonce}#> $global:LASTEXITCODE = $null; $dtmcp_ok = $true; ` +
+      `try { ${body}; $dtmcp_ok = $? } catch { $dtmcp_ok = $false; $_ | Out-Host } ` +
+      `finally { $dtmcp_c=$LASTEXITCODE; ('${head}'+"${tail}")+'|'+([string]$dtmcp_c)+'|'+$dtmcp_ok } <#E${nonce}#>`
+    );
   }
   // powershell — the prologue carries a trailing `# <nonce>` comment (harmless;
   // PowerShell comments run to end-of-line, the assignment completes first) so
@@ -999,9 +1063,51 @@ export function resolveExitShell(
  * issue.
  */
 export function stripExitArtifacts(slice: string, nonce: string): string {
-  const kept = slice.split("\n").filter((line) => !line.includes(nonce));
-  // Trim the blank edges the dropped lines can leave behind.
-  return kept.join("\n").replace(/^\n+/, "").replace(/\n+$/, "");
+  // internal #374: the one-line PowerShell command (Windows Terminal) wraps in a narrow window, and its
+  // middle rows carry no nonce. Its echo starts with `<#S<nonce>#>` and ends with `<#E<nonce>#>`, and is
+  // printed before any output, so the rows from the first to the second are echo only (gate 2 on #942).
+  // The markers are found in the rows joined without breaks, so a marker that a wrap split is still
+  // found, and the match is mapped back to the rows it spans (PR codex on #942).
+  // Each row's trailing \r (a CRLF read) is left out of the search, or it would sit inside a wrapped
+  // marker (PR codex on #942); the rows themselves are kept as read.
+  const rows = slice.split("\n");
+  const bare = rows.map((r) => r.replace(/\r$/, ""));
+  const joined = bare.join("");
+  const sFound = joined.indexOf(`<#S${nonce}#>`);
+  const eMark = `<#E${nonce}#>`;
+  const eAt = joined.indexOf(eMark, Math.max(sFound, 0));
+  // A read cut to its last rows can start inside the echo, past the start marker (PR codex on #942): the
+  // echo is printed before any output, so everything up to the end marker is echo.
+  const sAt = sFound >= 0 ? sFound : 0;
+  // The row an offset in `joined` falls in, and where that row starts. Both cuts below are worked out on
+  // `bare` before `rows` changes; the later rows go first, so the echo's row numbers still hold (agy on #952).
+  const rowOf = (offset: number): { row: number; start: number } => {
+    let acc = 0;
+    for (let i = 0; i < bare.length; i++) {
+      if (offset < acc + bare[i]!.length) return { row: i, start: acc };
+      acc += bare[i]!.length;
+    }
+    return { row: bare.length - 1, start: acc - (bare[bare.length - 1]?.length ?? 0) };
+  };
+  // internal #377 item 1: the sentinel is the last thing the run prints; the rows after it are the shell's
+  // next prompt (in Windows Terminal, padded to the width), which came back as the end of `output` — the
+  // whole of it for a command that prints nothing. Cut from the sentinel's row. The echo never holds the
+  // token whole (buildExitCommand splits it), so its first whole occurrence is the output line. Output that
+  // ended without a newline shares the sentinel's row: what is before the token is kept.
+  const tokenAt = joined.indexOf(exitToken(nonce), eAt >= 0 ? eAt : 0);
+  const tail = tokenAt >= 0 ? rowOf(tokenAt) : null;
+  const echo = eAt >= 0 ? { first: rowOf(sAt).row, last: rowOf(eAt + eMark.length - 1).row } : null;
+  if (tail !== null) {
+    const before = bare[tail.row]!.slice(0, tokenAt - tail.start);
+    rows.splice(tail.row);
+    rows.push(before);
+  }
+  if (echo !== null) rows.splice(echo.first, Math.min(echo.last, rows.length - 1) - echo.first + 1);
+  const kept = rows.filter((line) => !line.includes(nonce));
+  // Trim the blank edges the dropped lines can leave behind — at the end, also the padding and \r that
+  // Windows Terminal leaves on the last row (gate 2 on #952). Spaces the command itself printed at the very
+  // end go too: in Windows Terminal they cannot be told from the padding (agy on #952).
+  return kept.join("\n").replace(/^\n+/, "").replace(/\s+$/, "");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1026,7 +1132,17 @@ export const terminalReadHandler = async ({
     // via the registered nonce tab title (which also gates on the tab being ACTIVE) — else decline
     // rather than risk reading a same-title sibling / another tab (never a wrong-pane read). paneId
     // overrides windowTitle.
-    if (paneId !== undefined) {
+    // internal #331 / #337: a classic pane is read by its window handle, whatever its title (see
+    // readTerminalRawByPaneId); OCR, which finds its window by title, is used for it only while the title is
+    // unique.
+    let pinned: WindowZInfo | null = null;
+    const parsedPane = paneId !== undefined ? parsePaneId(paneId) : null;
+    if (paneId !== undefined && parsedPane?.kind === "classic") pinned = findTerminalWindowByHwnd(parsedPane.hwnd);
+    if (pinned !== null) {
+      windowTitle = pinned.title;
+    } else if (paneId !== undefined) {
+      // Not a live console by that handle (a wt pane, or a handle of another terminal window): by title, which
+      // must be unique, as before.
       const resolved = resolvePaneTitle(paneId);
       if (resolved === null) {
         // Shape-aware suggest (windowTitle-in-paneId-slot mixup / malformed / gone) — code stays
@@ -1042,23 +1158,33 @@ export const terminalReadHandler = async ({
     if (windowTitle === undefined || windowTitle === "") {
       return failWith("terminal(action='read') requires windowTitle or paneId", "terminal:read", {});
     }
-    const win = findTerminalWindow(windowTitle, "read");
+    const win = pinned ?? findTerminalWindow(windowTitle, "read");
     if (!win) {
       return failWith("Terminal window not found: " + windowTitle, "terminal:read", { windowTitle });
     }
 
-    const obs = observeTarget(windowTitle, win.hwnd, win.title);
+    // A pinned read is keyed by its handle: two same-titled panes must not share one observation slot.
+    const obs = observeTarget(pinned !== null ? handleObservationKey(pinned.hwnd) : windowTitle, win.hwnd, win.title);
     const identityHints = toTargetHints(obs.identity);
 
     let raw: string | null = null;
     let usedSource: "uia" | "ocr" = "uia";
 
     if (source === "uia" || source === "auto") {
-      raw = await getTextViaTextPattern(win.title);
+      raw = await getTextViaTextPattern(win.title, undefined, pinned !== null ? { pinnedHwnd: pinned.hwnd } : undefined);
     }
-    if ((raw === null || raw === "") && source !== "uia") {
+    // OCR finds its window by title: for a pinned pane only while that title is unique, and then with the title
+    // read NOW — the one read before the UIA await may have moved to a sibling since (codex on #892).
+    let ocrRefusedSharedTitle = false;
+    const ocrTitle = (): string | null => {
+      const t = pinned === null ? win.title : paneId !== undefined ? resolveTitleByHwnd(paneId) : null;
+      ocrRefusedSharedTitle = t === null;
+      return t;
+    };
+    const ocrWindowTitle = (raw === null || raw === "") && source !== "uia" ? ocrTitle() : null;
+    if (ocrWindowTitle !== null) {
       try {
-        const { words } = await recognizeWindow(win.title, ocrLanguage);
+        const { words } = await recognizeWindow(ocrWindowTitle, ocrLanguage);
         // Preserve 2D layout: cluster by y, sort by x, join with \n.
         // Critical for sinceMarker compatibility with the UIA path.
         raw = ocrWordsToLines(words);
@@ -1075,11 +1201,16 @@ export const terminalReadHandler = async ({
         "TerminalTextPatternUnavailable",
         "TextPattern not available and no OCR fallback usable",
         {
-          suggest: [
-            "Retry with source:'ocr' to force OCR",
-            "Verify the window is actually a terminal (Windows Terminal, conhost, PowerShell)",
-          ],
-          context: { windowTitle: win.title },
+          suggest: ocrRefusedSharedTitle
+            ? [
+              "OCR was not used: another window has this pane's title, and OCR finds its window by title. " +
+                "Give the pane a unique title (or close the other window), then retry",
+            ]
+            : [
+              "Retry with source:'ocr' to force OCR",
+              "Verify the window is actually a terminal (Windows Terminal, conhost, PowerShell)",
+            ],
+          context: { windowTitle: win.title, ...(ocrRefusedSharedTitle ? { ocr: "refused_shared_title" } : {}) },
         },
       );
     }
@@ -1114,6 +1245,8 @@ export const terminalReadHandler = async ({
 
     const cacheStateHints = buildCacheStateHints(win.hwnd, obs.invalidatedBy ? { reason: obs.invalidatedBy, previousTarget: obs.previousTarget } : null);
 
+    // internal #357: an OCR read with another language's engine (no pack installed for the one asked) says so.
+    const ocrLangWarning = usedSource === "ocr" ? ocrLanguageWarning(ocrLanguage) : null;
     const payload = {
       ok: true,
       text: returnText,
@@ -1130,6 +1263,7 @@ export const terminalReadHandler = async ({
         },
         ...(Object.keys(cacheStateHints).length > 0 ? { caches: cacheStateHints } : {}),
         ...(usedSource === "ocr" ? { ocrFallbackFired: true } : {}),
+        ...(ocrLangWarning !== null ? { warnings: [ocrLangWarning] } : {}),
       },
     };
 
@@ -1142,6 +1276,41 @@ export const terminalReadHandler = async ({
 // ─────────────────────────────────────────────────────────────────────────────
 // terminal_send
 // ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * `terminal run`'s warning for a send that failed: the send's code, and its `context.detail` when it has
+ * one — a Windows Terminal refusal's detail says which check failed, and each has its own way on
+ * (internal #286, gate 2 on #934).
+ */
+export function sendFailedWarning(payload: { code?: string; context?: { detail?: unknown; foregroundRestored?: unknown } }): string {
+  if (!payload.code) return "terminal(action='send') failed";
+  const detail = typeof payload.context?.detail === "string" ? ` (${payload.context.detail})` : "";
+  // Nothing was typed, but the terminal is in front of the user's window: they need to hear it first.
+  const left = payload.context?.foregroundRestored === false
+    ? "; the terminal was brought in front and the window the user was in could not be put back — tell the user first"
+    : "";
+  return `terminal(action='send') failed: ${payload.code}${detail}${left}`;
+}
+
+/** internal #372 — a refusal from the shared WT checks, as this tool answers it. */
+function wtGuardFailure(r: WtGuardRefusal, windowTitle: string | undefined): ToolResult {
+  return wtRefusalFailure(r.why, windowTitle, { tabName: r.tabName, leftInFront: r.leftInFront },
+    r.foregroundRestored !== undefined ? { foregroundRestored: r.foregroundRestored } : {});
+}
+
+/** internal #286 — a refused paste into Windows Terminal; nothing was typed. */
+function wtRefusalFailure(
+  why: WtRefusal,
+  windowTitle: string | undefined,
+  opts: { tabName?: string; leftInFront?: boolean } = {},
+  extra: Record<string, unknown> = {},
+): ToolResult {
+  return failWith(
+    new Error(`WindowsTerminalTargetUnsafe: ${wtRefusalSentence(why, opts)}`),
+    "terminal:send",
+    { windowTitle, detail: why, ...extra },
+  );
+}
 
 export const terminalSendHandler = async ({
   windowTitle, paneId, input, method: inputMethod = "auto", chunkSize = 100,
@@ -1219,6 +1388,16 @@ export const terminalSendHandler = async ({
       if (notifyDispatch) fireTerminalDispatch(paneId ?? String(win.hwnd), input);
     };
 
+    // internal #340: to a classic console, a U+0003 must be a send of its own (see ctrlCNotAlone), on every
+    // method, and before any work is done for a send that will not go.
+    const isConsole = (() => { try { return getWindowClassName(win.hwnd) === "ConsoleWindowClass"; } catch { return false; } })();
+    if (isConsole && ctrlCNotAlone(input)) {
+      return failCode("InvalidArgs", "terminal(action='send'): U+0003 (Ctrl+C) with other text in the same send", {
+        suggest: [CTRL_C_ALONE_HINT],
+        context: { at: input.indexOf("\u0003") },
+      });
+    }
+
     // ── ADR-013 Option E: foreground_flash 明示 opt-in path ─────────────────
     // method:'foreground_flash' は WT 等 WM_CHAR 不対応 terminal 用、Clipboard
     // + foreground steal + paste + restore の 50-80ms 妥協 BG path。caller が
@@ -1255,7 +1434,7 @@ export const terminalSendHandler = async ({
         // Codex Round 1 P2-B 反映: input が CR/LF 終端なら Enter 重複送信を回避
         // (= 既存 BG path の newline guard と同 contract、conhost で blank command
         //  実行を防ぐ)。
-        if (pressEnter && !/[\r\n]$/.test(input)) {
+        if (pressEnter && !/[\r\n]$/.test(input) && input !== "\u0003") {
           postEnterToHwnd(win.hwnd);
         }
         markDispatched(); // delivered via wm_char
@@ -1285,16 +1464,42 @@ export const terminalSendHandler = async ({
       // desktop. (The wm_char branch above does not take it, and reaches such a window.)
       const flashAway = await offDesktopTarget(win, enumWindowsInZOrder, paneId === undefined ? windowTitle : undefined);
       if (flashAway) return offDesktopFailure("terminal:send", flashAway, { extra: { method: "foreground_flash" } });
+      // internal #286: the tab checks of the foreground road; the flash then checks the tab again
+      // around its own focus move and puts the focus on the terminal pane before pasting. Not with
+      // focusFirst:false, as on the foreground road: the key locker's exit probe sends that way
+      // (gate 2 on #934). The flash does not restore a minimized window (gate 2 on #764), and a
+      // minimized window's tab is not read.
+      if (focusFirst && win.isMinimized) {
+        return wtRefusalFailure("minimized", win.title, {}, { method: "foreground_flash" });
+      }
+      const flashTab = focusFirst ? await readWtTab(channel.hwnd, wtCheckDeps()) : null;
+      if (flashTab && !flashTab.ok) return wtRefusalFailure(flashTab.why, win.title, { tabName: flashTab.tabName }, { method: "foreground_flash" });
       // ADR-035 Phase 1 — see the keyboard twin: the foreground-flash channel
       // steals focus to paste, which is the route a mis-resolved terminal
       // destination turns into a command run in the wrong shell.
       logDispatchSink({ sink: "foreground_flash", tool: "terminal:send", targetHwnd: channel.hwnd });
+      // The window the flash is to put back, read so its failures can say whether it did (agy on #934).
+      const flashPrev = flashTab?.ok ? activeHwnd() : undefined;
       const flashResult = injectViaForegroundFlash(
         channel.hwnd,
         channel.pid,
         input,
-        { pressEnter: flashPressEnter }, // terminal:send default true、改行終端なら抑止
+        {
+          pressEnter: flashPressEnter, // terminal:send default true、改行終端なら抑止
+          ...(flashTab?.ok && { focusTerminalPane: true, expectedTabRuntimeId: flashTab.tab.runtimeId }),
+        },
       );
+      if (!flashResult.ok && flashTab?.ok &&
+        (flashResult.reason === "terminal_tab_changed" || flashResult.reason === "terminal_focus_failed")) {
+        // The flash raises these after it tried to put the foreground back, and does not say whether
+        // that worked, so it is read here: back means the window in front before the flash is in front
+        // again (gate 2 and agy on #934). A read that fails, either side, is "not back".
+        const now = activeHwnd();
+        const leftInFront = flashPrev === undefined || now === undefined || now !== flashPrev;
+        return flashResult.reason === "terminal_tab_changed"
+          ? wtRefusalFailure("tab_changed", win.title, { tabName: flashTab.tab.name, leftInFront }, { method: "foreground_flash", foregroundRestored: !leftInFront })
+          : wtRefusalFailure("pane_not_focused", win.title, { leftInFront }, { method: "foreground_flash", foregroundRestored: !leftInFront });
+      }
       if (!flashResult.ok) {
         // OQ8 follow-up: prefix the code so classify() routes this to
         // `ForegroundFlashFailed` (root suggest from SUGGESTS) instead of the
@@ -1330,6 +1535,8 @@ export const terminalSendHandler = async ({
           foregroundRestoreMethod: flashResult.result?.foregroundRestoreMethod,
           clipboardRestored: flashResult.result?.clipboardRestored,
           clipboardSkippedFormats: flashResult.result?.clipboardSkippedFormats ?? [],
+          // internal #371: the own-tab check could not decide.
+          ...(flashTab?.ok && flashTab.note !== undefined && { warnings: [flashTab.note] }),
         },
       });
     }
@@ -1364,7 +1571,8 @@ export const terminalSendHandler = async ({
       // atomically, works in raw mode, and steals no foreground — the same
       // primitive action=run exit-mode uses. Scope = method:'auto' only (see
       // shouldUseConsolePasteForSend); 'background' keeps WM_CHAR for #183.
-      if (shouldUseConsolePasteForSend(inputMethod, targetClass, pressEnter)) {
+      // internal #340: a Ctrl+C is a key press, never pasted text (the paste would also add its Enter).
+      if (input !== "\u0003" && shouldUseConsolePasteForSend(inputMethod, targetClass, pressEnter)) {
         // Secret carve-out: console-paste puts text on the system clipboard for
         // ~260ms (restored after), so a credential prompt must NOT use it. Read
         // the pre-send baseline; skip to WM_CHAR for a secret prompt. Use
@@ -1484,7 +1692,8 @@ export const terminalSendHandler = async ({
 
       // Avoid duplicate Enter if input already ends with CR/LF
       const inputEndsWithNewline = /[\r\n]$/.test(input);
-      const effectivePressEnter = pressEnter && !inputEndsWithNewline;
+      // internal #340: an Enter after a Ctrl+C would be text after it (lost in PowerShell, see below).
+      const effectivePressEnter = pressEnter && !inputEndsWithNewline && !input.endsWith("\u0003");
 
       // Verification scope (issue #173 P2-4 review feedback):
       // The post-send UIA read-back is meant to catch silent BG failures on
@@ -1508,19 +1717,42 @@ export const terminalSendHandler = async ({
       const baselineMarker =
         baselineRaw !== null ? makeMarker(stripAnsi(baselineRaw)) : null;
 
-      // Send in chunks to avoid saturating the terminal input queue.
+      // internal #334: a classic console takes the whole send as key presses in one run of
+      // bin/console-input.exe — the Enter too, when pressEnter — and the helper counts what it wrote. Only when
+      // it cannot start (no exe, no .NET runtime, no attach) does the send go out as chunked WM_CHAR, as before,
+      // and then the helper is not tried again for this send.
       let totalSent = 0;
-      for (let i = 0; i < input.length; i += chunkSize) {
-        const chunk = input.slice(i, i + chunkSize);
+      let viaHelper = false;
+      if (targetClass === "ConsoleWindowClass" && input.length > 0) {
+        const w = writeConsoleInputViaHelper(win.hwnd, effectivePressEnter ? `${input}\r` : input);
+        if (w !== null) {
+          viaHelper = true;
+          logDispatchSink({ sink: "console_input", tool: "terminal:send", targetHwnd: win.hwnd });
+          totalSent = Math.min(w.sent, input.length);
+          if (!w.full) {
+            // Not all of it confirmed (a short write, a timeout): never send it again (it may be there).
+            return failWith(
+              new Error("BackgroundInputIncomplete"),
+              "terminal:send",
+              { sent: totalSent, total: input.length }
+            );
+          }
+        }
+      }
+
+      // Send in chunks to avoid saturating the terminal input queue.
+      const chunks = viaHelper ? [] : chunkWholeLineBreaks(input, chunkSize);
+      for (let c = 0; c < chunks.length; c++) {
+        const chunk = chunks[c]!;
         // ADR-035 Phase 1: one event for the whole chunked send — every chunk
         // goes to the same handle, so per-chunk events would only repeat it.
         // Inside the loop, though, not before it: `input` has no minimum length,
         // so an empty send would otherwise record a WM_CHAR that never went out
         // (Opus Round 2 P1).
-        if (i === 0) {
+        if (c === 0) {
           logDispatchSink({ sink: "wm_char", tool: "terminal:send", targetHwnd: win.hwnd });
         }
-        const result = postCharsToHwnd(win.hwnd, chunk);
+        const result = postCharsToHwnd(win.hwnd, chunk, { wmCharOnly: true });
         totalSent += result.sent;
         if (!result.full) {
           // Partial WM_CHAR delivery — fail regardless of method (PR #64 Codex P1):
@@ -1555,7 +1787,11 @@ export const terminalSendHandler = async ({
       //     the WT regression that motivated this change.
       const checkText = input.replace(/[\r\n]+$/, "");
       const hasEmbeddedNewline = /[\r\n]/.test(checkText);
+      // internal #334: text the console-input helper wrote is in the console's input — it counted it. A read
+      // of the screen cannot confirm that while the reader is busy (a slow prompt, a running command), and
+      // answered BackgroundInputNotDelivered for text that then ran (win2, PR #891).
       let verifiable =
+        !viaHelper &&
         verificationNeeded &&
         baselineMarker !== null &&
         checkText.length > 0 &&
@@ -1631,7 +1867,8 @@ export const terminalSendHandler = async ({
         );
       }
 
-      if (effectivePressEnter) postEnterToHwnd(win.hwnd);
+      // The helper wrote the Enter with the text; WM_CHAR posts it as a key.
+      if (effectivePressEnter && !viaHelper) postEnterToHwnd(win.hwnd);
 
       // Issue #183: surface hidden-input detection via the §4.2 verifyDelivery
       // hint shape so callers can react (skip retry, switch to foreground).
@@ -1649,14 +1886,14 @@ export const terminalSendHandler = async ({
           : null;
 
       appendTopologyWarnings(bgWarnings);
-      markDispatched(); // delivered via chunked wm_char
+      markDispatched(); // delivered via the console-input helper or chunked wm_char
       return ok({
         ok: true,
         sent: input.slice(0, totalSent),
         pressedEnter: effectivePressEnter,
         focusRestored: false,
         method: "background",
-        channel: "wm_char",
+        channel: viaHelper ? "console_input" : "wm_char",
         foregroundChanged: false,
         post: {
           focusedWindow: null,
@@ -1674,8 +1911,8 @@ export const terminalSendHandler = async ({
 
     // Capture current foreground for restore.
     const allBefore = enumWindowsInZOrder();
-    const prevFg = allBefore.find((w) => w.isActive);
-    const prevFgHwnd = prevFg?.hwnd ?? null;
+    let prevFg = allBefore.find((w) => w.isActive);
+    let prevFgHwnd = prevFg?.hwnd ?? null;
 
     const warnings: string[] = [];
     const homingNotes: string[] = [];
@@ -1685,6 +1922,46 @@ export const terminalSendHandler = async ({
     // desktop. Refused before anything is focused or pasted.
     const away = focusFirst ? await offDesktopTarget(win, allBefore, paneId === undefined ? windowTitle : undefined) : null;
     if (away) return offDesktopFailure("terminal:send", away);
+    // internal #387: with focusFirst:false the paste goes to whatever window is in front. win2 measured a
+    // Notepad in front taking it 3/3 while the reply named the console (internal dev/380-design-spike).
+    // So the window in front must be this terminal: another window — an owned dialog of its included,
+    // which would take the keys — or no window at all (locked, secure desktop) is refused and nothing is
+    // sent. When the OS cannot be asked, the send goes on as before. The key locker's secure dialog is not
+    // named (it is excluded from every road that could address it).
+    if (!focusFirst) {
+      const front = readForegroundHwnd();
+      if (front !== undefined && (front === null || !sameHwnd(front, win.hwnd))) {
+        const inFront = front === null
+          ? null
+          : isExcludedWindowHandle(front)
+            ? { excluded: true }
+            : { hwnd: hwnd32(front), title: (() => { try { return getWindowTitleW(front); } catch { return ""; } })() };
+        return failCode(
+          "TerminalNotInFront",
+          "focusFirst:false sends to the window in front, and the window in front is not this terminal. Nothing was sent.",
+          { suggest: getSuggestsForCode("TerminalNotInFront"), context: { windowTitle: win.title, hwnd: hwnd32(win.hwnd), inFront } },
+        );
+      }
+    }
+    // internal #286: Windows Terminal is brought in front and pasted into without asking (the
+    // user's decision), so its selected tab is checked the way `desktop_act` checks it around its
+    // question. Only when this call takes the foreground: with focusFirst:false the caller types
+    // into the window already in front on purpose. A minimized window's tab is read only once the
+    // focus move below has restored it (gate 2 on #934).
+    const isWt = focusFirst && isWindowsTerminal(canInjectViaPostMessage(win.hwnd));
+    let wtBefore: WtTab | null = null;
+    // internal #372: the checks are shared with keyboard (`_wt-foreground-paste.ts`).
+    if (isWt) {
+      const pre = await wtBeforeFocus(win);
+      if (!pre.ok) return wtGuardFailure(pre.refusal, windowTitle);
+      wtBefore = pre.before;
+    }
+    if (isWt) {
+      // The window to put back is the one in front now, after the tab read above: the user may have
+      // moved while it ran (gate 2 on #934).
+      prevFg = enumWindowsInZOrder().find((w) => w.isActive);
+      prevFgHwnd = prevFg?.hwnd ?? null;
+    }
     if (focusFirst) {
       // Windows SetForegroundWindow is racy under load — retry until the target
       // really is in the foreground (or give up after 5 tries).
@@ -1753,7 +2030,45 @@ export const terminalSendHandler = async ({
       }
     }
 
-    if (preferClipboard) {
+    // internal #286 / #370: the tab is the same, WT is still in front, and the focus is on its pane.
+    if (isWt) {
+      const post = await wtAfterFocus(win.hwnd, wtBefore, prevFgHwnd);
+      if (!post.ok) return wtGuardFailure(post.refusal, windowTitle);
+      // internal #371: the own-tab check could not decide (said once, from this read: it always runs).
+      if (post.note !== undefined) warnings.push(post.note);
+    }
+
+    // internal #375 (win2 spike, internal f2cbbb0b): into Windows Terminal a pasted trailing newline does
+    // not run the line. A single line keeps it on the prompt (the newline is dropped), and text with a
+    // line break inside raises WT's multi-line paste warning, which holds the paste until it is answered.
+    // Both answered ok:true. So the trailing newlines are taken off the paste and sent as the Enter, as the
+    // flash does with its own input.
+    let sendText = input;
+    let enterAfter = pressEnter;
+    // Only for a paste: typed keys deliver each line break as a real Enter (typeWithPlainEnter), and a
+    // REPL's closing blank line must stay (PR codex on #944).
+    if (isWt && preferClipboard) {
+      // Any run of trailing line-break characters, a lone \r included (gate 2 on #944).
+      const trimmed = input.replace(/[\r\n]+$/, "");
+      if (trimmed !== input) {
+        // Text that is only line breaks: nothing is pasted, and the Enter is the whole send (gate 2 on #944).
+        sendText = trimmed;
+        enterAfter = true;
+      }
+      // A line break inside: PowerShell's line editor drops the first Enter after a multi-line paste, so
+      // the last line may stay on the prompt (internal #374).
+      if (/[\r\n]/.test(sendText) && enterAfter) {
+        warnings.push(
+          "The text has more than one line, and in PowerShell inside Windows Terminal the last line may stay on the " +
+          "prompt without running. Read the terminal (terminal action:'read') before sending anything else; joining " +
+          "the commands on one line (a; b) avoids it.",
+        );
+      }
+    }
+
+    if (sendText === "") {
+      // internal #375: only line breaks were given, and they are the Enter below; nothing to paste.
+    } else if (preferClipboard) {
       let chosenKey: "ctrl+v" | "ctrl+shift+v" = pasteKey === "auto" ? "ctrl+v" : pasteKey;
       if (pasteKey === "auto") {
         const procName = getProcessIdentityByPid(getWindowProcessId(win.hwnd)).processName.toLowerCase();
@@ -1764,13 +2079,13 @@ export const terminalSendHandler = async ({
       // ADR-035 Phase 1: the event is emitted inside `typeViaClipboard`, at the
       // paste boundary — the clipboard write can fail first, and a paste that
       // never happened must not be on record (Opus Round 2 P1).
-      clipboardOutcome = await typeViaClipboard(input, chosenKey, "terminal:send");
+      clipboardOutcome = await typeViaClipboard(sendText, chosenKey, "terminal:send");
     } else {
-      logDispatchSink({ sink: "sendinput", tool: "terminal:send", targetHwnd: null, payloadChars: input.length });
-      await keyboard.type(input);
+      logDispatchSink({ sink: "sendinput", tool: "terminal:send", targetHwnd: null, payloadChars: sendText.length });
+      await keyboard.type(sendText);
     }
 
-    if (pressEnter) {
+    if (enterAfter) {
       const enter = parseKeys("enter");
       await keyboard.pressKey(...enter);
       await keyboard.releaseKey(...enter);
@@ -1806,8 +2121,9 @@ export const terminalSendHandler = async ({
     appendTopologyWarnings(warnings);
     return ok({
       ok: true,
-      sent: input,
-      pressedEnter: pressEnter,
+      // What was typed and whether Enter followed: on Windows Terminal a trailing newline becomes the Enter (#375).
+      sent: sendText,
+      pressedEnter: enterAfter,
       focusRestored,
       ...(focusLost && { focusLost }),
       post: {
@@ -2172,6 +2488,26 @@ export async function readTerminalRaw(windowTitle: string): Promise<{ text: stri
   return { text: cleaned, marker: makeMarker(cleaned) };
 }
 
+/**
+ * internal #331 / #337: read a pane by its paneId. A classic pane is read by its window handle (the UIA read
+ * scoped to that hwnd, ADR-036), so its title does not matter: two locker consoles ssh'd to the same host both
+ * get `user@host: ~` as their title, and the title changes at login — the title-keyed read declined both
+ * (TerminalWindowNotFound / prompt_unreadable, win2 2026-10-31). A wt pane has no per-pane window, so it still
+ * resolves through its pinned nonce tab title (resolvePaneTitle). Null = the pane is gone (or its tab inactive).
+ */
+export async function readTerminalRawByPaneId(paneId: string): Promise<{ text: string; marker: string } | null> {
+  const parsed = parsePaneId(paneId);
+  if (parsed === null) return null;
+  if (parsed.kind === "classic") {
+    const win = findTerminalWindowByHwnd(parsed.hwnd);
+    if (win === null) return null;
+    const cleaned = stripAnsi((await getTextViaTextPattern(win.title, undefined, { pinnedHwnd: win.hwnd })) ?? "");
+    return { text: cleaned, marker: makeMarker(cleaned) };
+  }
+  const title = resolvePaneTitle(paneId);
+  return title === null ? null : readTerminalRaw(title);
+}
+
 /** Check if a window with the given hwnd still exists in the z-order list. */
 function isWindowStillAlive(hwnd: unknown): boolean {
   try {
@@ -2356,7 +2692,13 @@ export const terminalRunHandler = async ({
   // exit mode sends the command WRAPPED with the completion epilogue; all other
   // modes send the raw input. (exitShell is non-null here whenever mode==='exit'.)
   const sendInput =
-    until.mode === "exit" && exitShell ? buildExitCommand(input, exitShell, exitNonce) : input;
+    until.mode === "exit" && exitShell
+      ? buildExitCommand(input, exitShell, exitNonce, {
+        // internal #374: one line into Windows Terminal (and other non-console hosts). A classic console
+        // takes the multi-line form through its own paste, where every line runs (unchanged).
+        oneLine: (() => { try { return getWindowClassName(hwnd) !== "ConsoleWindowClass"; } catch { return false; } })(),
+      })
+      : input;
 
   // Capture the baseline marker BEFORE sending. If we wait until after the send
   // returns, fast-completing commands (e.g. `echo`) may already have written
@@ -2400,11 +2742,15 @@ export const terminalRunHandler = async ({
     notifyDispatch: false as const,
   };
 
-  const parseSendResult = (r: ToolResult): { ok?: boolean; code?: string } | null => {
+  type SendPayload = {
+    ok?: boolean; code?: string; context?: { detail?: unknown; foregroundRestored?: unknown };
+    hints?: { warnings?: unknown };
+  };
+  const parseSendResult = (r: ToolResult): SendPayload | null => {
     try {
       const block = r.content[0];
       if (block?.type === "text") {
-        return JSON.parse(block.text) as { ok?: boolean; code?: string };
+        return JSON.parse(block.text) as SendPayload;
       }
     } catch { /* fall through */ }
     return null;
@@ -2423,7 +2769,7 @@ export const terminalRunHandler = async ({
   //     the cost of a brief focus steal — WT cannot take WM_CHAR anyway, and a
   //     non-conhost terminal has no no-steal console-paste equivalent.
   // Non-exit modes are unchanged (method:'auto').
-  let sendPayload: { ok?: boolean; code?: string } | null;
+  let sendPayload: SendPayload | null;
   if (until.mode === "exit") {
     const targetClass = (() => {
       try { return getWindowClassName(hwnd); } catch { return ""; }
@@ -2467,7 +2813,7 @@ export const terminalRunHandler = async ({
     // retry exhausted, etc.). Surface the code in warnings so callers can
     // branch on the underlying cause without parsing the message.
     const alive = isWindowStillAlive(hwnd);
-    const sendCode = sendPayload.code;
+
     const res: TerminalRunResponse = {
       ok: false,
       output: "",
@@ -2476,12 +2822,7 @@ export const terminalRunHandler = async ({
         elapsedMs: Date.now() - startedAt,
       },
       hwnd: String(hwnd),
-      warnings: [
-        ...warnings,
-        sendCode
-          ? `terminal(action='send') failed: ${sendCode}`
-          : `terminal(action='send') failed`,
-      ],
+      warnings: [...warnings, sendFailedWarning(sendPayload)],
     };
     return ok(res);
   }
@@ -2492,6 +2833,12 @@ export const terminalRunHandler = async ({
   // epilogue-wrapped `sendInput`. Positive gate (=== true) so a null/unparsed
   // payload stays fail-closed (no phantom record). This is the single notifier
   // for the run path; the nested send was suppressed via notifyDispatch=false.
+  // internal #371 (gate 2 on #941): the send's own warnings — among them "whether the selected tab is the
+  // client's could not be checked" — are the run's too; they were dropped with the rest of its reply.
+  if (sendPayload?.ok === true && Array.isArray(sendPayload.hints?.warnings)) {
+    for (const w of sendPayload.hints.warnings) if (typeof w === "string" && !warnings.includes(w)) warnings.push(w);
+  }
+
   if (sendPayload?.ok === true) {
     // Key by the PUBLIC paneId when the caller targeted one (a wt pane's driver key is `wt:…`, NOT the
     // host-window String(hwnd) — keying by hwnd would silently never arm the autofill loop for wt panes).
@@ -2789,8 +3136,13 @@ export const terminalRunHandler = async ({
             previousMatched?: boolean;
             invalidatedBy?: string;
           };
+          warnings?: string[];
         };
       };
+      // internal #357: a read over OCR with another language's engine says so; run passes it on (gate 2 on #961).
+      for (const w of parsed.hints?.warnings ?? []) {
+        if (w.startsWith("ocr_language_fallback:")) warnings.push(w);
+      }
       if (parsed.ok === false) {
         // Surface read-handler failures (e.g. source:'uia' on a terminal
         // without TextPattern) instead of silently returning ok:true with
@@ -2834,18 +3186,24 @@ export const terminalRunHandler = async ({
         outputIntegrity = integrity;
         if (integrity === "baseline_lost") {
           output = "";
+          // internal #241 (win2: 2.1.0 dogfood, and a prompt that rewrites itself on Enter on 2026-11-10):
+          // the marker is also lost when the text on screen before the send is redrawn afterwards, and
+          // then the command ran; a caller told to "rerun" ran it twice. Finding this run's output another
+          // way — anchoring on its own echo was tried — can pass an earlier run's output off as this one's
+          // (a pre-send read taken while the terminal settles undercounts earlier echoes; list predictions
+          // and the error view reprint the command), so the reply says what is known instead. Not "it
+          // ran": the same answer comes when the keys never reached this terminal (focus did not move).
           readError = {
             code: "BaselineMarkerLost",
             error:
-              "baseline marker lost beyond 32k scan window — scrollback may contain pre-baseline output (previous-session residue)",
+              "The command may have run (or still be running), but this run's output could not be told apart from what was on screen before it: the text before the send was not found again (it scrolled out of the 32k scan window, or was redrawn). It may also not have reached this terminal at all.",
             suggest: [
-              "Use until:{mode:'pattern', pattern:'<expected output>'} for long-running commands so the run can match without falling back to a marker scan",
-              "Increase timeoutMs and ensure the command produces output before quiet detection elapses",
-              "If the command genuinely produces no diff, call terminal({action:'send'}) followed by terminal({action:'read', sinceMarker:...}) for explicit incremental fetches",
+              "Do NOT send the command again until you have read this terminal: terminal({action:'read'}) with the same windowTitle or paneId as this run, and look for this run's output and a new prompt.",
+              "If it is still running, wait and read again.",
             ],
           };
           warnings.push(
-            "BaselineMarkerLost: scrollback may contain pre-baseline output — output suppressed. Use pattern mode for long-running commands.",
+            "BaselineMarkerLost: the command may have run; its output could not be separated from earlier text, so output is empty. Read this terminal before sending it again.",
           );
           // finalMarker stays undefined; the buffer we read is not a trusted
           // anchor for a follow-up sinceMarker call.
@@ -2867,6 +3225,17 @@ export const terminalRunHandler = async ({
     if (lockHint !== null) {
       warnings.push(lockHint);
     }
+  }
+
+  // internal #377 (2.4.1 dogfood): a run that timed out answers ok:true — ok means the output was read,
+  // and a failure would invite a wrapper to send the command again (#241). What timeout means for the
+  // command itself is said here.
+  if (completionReason === "timeout") {
+    warnings.push(
+      "The run timed out: the command may still be running, or may have stopped without the end this run " +
+      "waited for. ok:true only means the output was read. Read this terminal (terminal action:'read') before " +
+      "sending anything else to it.",
+    );
   }
 
   // ADR-035 Phase C-0 — same advisory as the send path above.
@@ -3123,7 +3492,7 @@ export function registerTerminalTools(server: McpServer): void {
         purpose: "Interact with a terminal window: read output, send input, or run+wait+read in one call. action='read' / action='send' absorb the formerly-standalone read/send tools (Phase 4).",
         details: "action='run' is the recommended high-level workflow: send command → wait until quiet/pattern/timeout → read output. The command text is passed as `input` (the legacy parameter name `command` is also accepted as a deprecated alias — see issue #245). Returns completion={reason, elapsedMs} first-class plus outputIntegrity:'ok'|'baseline_lost' so callers can detect when scrollback could not be anchored to the pre-send buffer. action='read' reads current text via UIA TextPattern (falls back to OCR); use sinceMarker for incremental diff. action='send' sends a command with focus management.",
         prefer: "action='run' for command execution + result. For long-running commands (test runners, builds, deploys) use until:{mode:'pattern', pattern:'<final marker>'} — the default quiet mode is tuned for short interactive commands and may complete prematurely on multi-second silent gaps mid-run. Use action='read'/'send' for fine-grained control or when you need to interleave other actions. read/send/run also accept a launch_console `paneId` (pass the paneId field, NOT windowTitle) to keep targeting a pane after its title changes.",
-        caveats: "Do not screenshot the terminal — action='read' is cheaper and structured. action='run' supports completion reasons: quiet | pattern_matched | exited | timeout | window_closed | window_not_found | send_failed (send rejected on a live window — see warnings for the underlying error code). until:{mode:'exit', shell:'bash'|'powershell'} (issue #386) returns completion.exitCode + reason:'exited' via an echo-immune sentinel that works for multiline input that pattern mode cannot anchor; pass shell explicitly (auto fails as ExitModeShellAmbiguous on WT/conhost/SSH), cmd is unsupported (ExitModeShellUnsupported), open-construct input is rejected (ExitModeUnsafeInput). When outputIntegrity:'baseline_lost' is returned, output is forced to '' and readError.code='BaselineMarkerLost' is set: rerun with until:{mode:'pattern',...} or longer timeoutMs. action='run' may also emit warnings prefixed FileLockCollision: when output reveals an EBUSY/Windows-lock/EAGAIN-EDEADLK file collision (issue #236). Default quietMs=1500 (issue #196); long silences require pattern mode. preferClipboard=true (send default) replaces the clipboard. Hidden-input prompts emit verifyDelivery.unverifiable (reason:'hidden_input_prompt') — use method:'foreground'. action='read' typed errors: TerminalWindowNotFound, TerminalTextPatternUnavailable (force source:'ocr'); stale sinceMarker → hints.terminalMarker.previousMatched:false on ok:true (omit sinceMarker). FG-path Win11 foreground refusal returns code:'ForegroundRestricted' — switch to method:'background' or DTM_BG_AUTO=1. Off-desktop target → WindowOnOtherDesktop, not sent. BG path auto-engages only when the target class is `ConsoleWindowClass` (conhost: cmd / PowerShell / pwsh) OR env DTM_BG_AUTO=1. Windows Terminal (`CASCADIA_HOSTING_WINDOW_CLASS`) is EXCLUDED (issue #173): WT runs on WinUI/XAML and silently drops WM_CHAR, so the FG path is default — pass sendOptions:{method:'background'} only if your WT build accepts BG input.",
+        caveats: "Do not screenshot the terminal — action='read' is cheaper and structured. action='run' supports completion reasons: quiet | pattern_matched | exited | timeout | window_closed | window_not_found | send_failed (send rejected on a live window — see warnings for the underlying error code). until:{mode:'exit', shell:'bash'|'powershell'} (issue #386) returns completion.exitCode + reason:'exited' via an echo-immune sentinel that works for multiline input that pattern mode cannot anchor (in WT, PowerShell input with a line break, # or --% can time out); pass shell explicitly (auto fails as ExitModeShellAmbiguous on WT/conhost/SSH), cmd is unsupported (ExitModeShellUnsupported), open-construct input is rejected (ExitModeUnsafeInput). outputIntegrity:'baseline_lost' (output '', readError.code='BaselineMarkerLost'): the command may have run — read this terminal before sending it again. action='run' may also emit warnings prefixed FileLockCollision: when output reveals an EBUSY/Windows-lock/EAGAIN-EDEADLK file collision (issue #236). Default quietMs=1500 (issue #196); long silences require pattern mode. preferClipboard=true (send default) replaces the clipboard. Hidden-input prompts emit verifyDelivery.unverifiable (reason:'hidden_input_prompt') — use method:'foreground'. action='read' typed errors: TerminalWindowNotFound, TerminalTextPatternUnavailable (force source:'ocr'); stale sinceMarker → hints.terminalMarker.previousMatched:false on ok:true (omit sinceMarker). FG-path Win11 foreground refusal returns code:'ForegroundRestricted' — switch to method:'background' or DTM_BG_AUTO=1. Off-desktop target → WindowOnOtherDesktop, not sent. BG path auto-engages only when the target class is `ConsoleWindowClass` (conhost: cmd / PowerShell / pwsh) OR env DTM_BG_AUTO=1. Windows Terminal drops WM_CHAR (issue #173), so it takes the FG path without asking; an unsafe tab is refused as WindowsTerminalTargetUnsafe (nothing typed; context.detail says why, e.g. split or own tab).",
         examples: [
           "terminal({action:'run', windowTitle:'PowerShell', input:'npm test', until:{mode:'pattern', pattern:'Test Files'}}) → recommended for test runners; matches when vitest summary appears",
           "terminal({action:'run', windowTitle:'pwsh', input:'ls'}) → quiet 1500ms wait, returns output (short interactive)",

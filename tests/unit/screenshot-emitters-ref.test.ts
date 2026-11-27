@@ -16,7 +16,12 @@ import path from "node:path";
 import crypto from "node:crypto";
 
 // ─── Hoisted mocks ────────────────────────────────────────────────────────────
-const { mockEnumWindowsInZOrder, mockGetWindowTitleW, mockGetWindowRectByHwnd, mockIsWindowProcessFrozen, mockVisibleFrame, mockHasBuffer, mockCaptureAllLayers, mockCaptureAndDiff, mockUpdateWindowCache, mockSaveSnapshot, mockGetWindows, mockResolveWindowTarget, mockCaptureWindowBackground, mockCaptureWindowWithFallback } = vi.hoisted(() => ({
+const { mockGetWindowClassName, mockGetTextViaTextPattern, mockGetUiElements, mockGetWindowProcessId, mockGetProcessIdentityByPid, mockEnumWindowsInZOrder, mockGetWindowTitleW, mockGetWindowRectByHwnd, mockIsWindowProcessFrozen, mockVisibleFrame, mockHasBuffer, mockCaptureAllLayers, mockCaptureAndDiff, mockUpdateWindowCache, mockSaveSnapshot, mockGetWindows, mockResolveWindowTarget, mockCaptureWindowBackground, mockCaptureWindowWithFallback } = vi.hoisted(() => ({
+  mockGetWindowClassName: vi.fn(() => ""),
+  mockGetTextViaTextPattern: vi.fn(),
+  mockGetUiElements: vi.fn(),
+  mockGetWindowProcessId: vi.fn(() => 1234),
+  mockGetProcessIdentityByPid: vi.fn(() => ({ pid: 1234, processName: "pwsh", processStartTimeMs: 100 })),
   mockEnumWindowsInZOrder: vi.fn(),
   mockGetWindowTitleW: vi.fn(),
   mockGetWindowRectByHwnd: vi.fn(),
@@ -41,7 +46,14 @@ vi.mock("../../src/engine/win32.js", async (importOriginal) => {
     getWindowTitleW: mockGetWindowTitleW,
     getWindowRectByHwnd: mockGetWindowRectByHwnd,
     isWindowProcessFrozen: mockIsWindowProcessFrozen,
+    getWindowClassName: mockGetWindowClassName,
+    getWindowProcessId: mockGetWindowProcessId,
+    getProcessIdentityByPid: mockGetProcessIdentityByPid,
   };
+});
+vi.mock("../../src/engine/uia-bridge.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../src/engine/uia-bridge.js")>();
+  return { ...actual, getTextViaTextPattern: mockGetTextViaTextPattern, getUiElements: mockGetUiElements };
 });
 vi.mock("../../src/engine/layer-buffer.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../src/engine/layer-buffer.js")>();
@@ -71,6 +83,17 @@ vi.mock("../../src/engine/image.js", () => ({
   // Internal #246: the real rule (a WGC frame covers the visible frame), with that frame mocked.
   capturedFrameRect: (_hwnd: unknown, source: string, rect: unknown) => (source === "wgc" ? mockVisibleFrame() : rect),
 }));
+
+// internal #357: runOcr and the language warning are seams; by default the real ones run.
+const { mockRunOcr, mockOcrLanguageWarning, mockRecognizeWindowByHwnd, mockRecognizeWindow } = vi.hoisted(() => ({ mockRunOcr: vi.fn(), mockOcrLanguageWarning: vi.fn(), mockRecognizeWindowByHwnd: vi.fn(), mockRecognizeWindow: vi.fn() }));
+vi.mock("../../src/engine/ocr-bridge.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../src/engine/ocr-bridge.js")>();
+  mockRunOcr.mockImplementation(actual.runOcr);
+  mockOcrLanguageWarning.mockImplementation(actual.ocrLanguageWarning);
+  mockRecognizeWindowByHwnd.mockImplementation(actual.recognizeWindowByHwnd);
+  mockRecognizeWindow.mockImplementation(actual.recognizeWindow);
+  return { ...actual, runOcr: mockRunOcr, ocrLanguageWarning: mockOcrLanguageWarning, recognizeWindowByHwnd: mockRecognizeWindowByHwnd, recognizeWindow: mockRecognizeWindow };
+});
 
 const { screenshotHandler, screenshotBgHandler, screenshotOcrHandler } = await import("../../src/tools/screenshot.js");
 
@@ -128,6 +151,56 @@ describe("diffMode — ADR-026 §3 per-frame by-ref", () => {
     expect(result.content.some((c) => c.type === "image")).toBe(false);
     expect(result.content.some((c) => c.type === "resource_link")).toBe(false);
     expect(result.content.some((c) => c.type === "text" && /\[MOVED\]/.test((c as { text: string }).text))).toBe(true);
+  });
+});
+
+// internal #248 (win2): a title two windows carry captured the first with no word that it was ambiguous.
+describe("mode='background' — says when a title matched several windows (internal #248)", () => {
+  const win = (h: number, title: string) => ({ windowHandle: h, title: Promise.resolve(title), region: Promise.resolve({ left: 0, top: 0, width: 300, height: 200 }) });
+  const zrow = (h: bigint, title: string) => ({ hwnd: h, title, region: { x: 0, y: 0, width: 300, height: 200 }, zOrder: 0, isActive: false, isMinimized: false, isMaximized: false, isCloaked: false });
+  const textOf = (r: { content: { type: string; text?: string }[] }) => r.content.filter((c) => c.type === "text").map((c) => c.text ?? "").join("\n");
+  const titleOf = (h: bigint) => (h === 67756n ? "XBOX Console" : h === 67686n ? "XBOX Accessories" : "Notepad");
+
+  it("captures the first match, and names the others by title and handle in the shared wording", async () => {
+    mockResolveWindowTarget.mockResolvedValue(null);
+    mockGetWindows.mockResolvedValue([win(67756, "XBOX Console"), win(67686, "XBOX Accessories"), win(500, "Notepad")]);
+    mockGetWindowTitleW.mockImplementation(titleOf);
+    mockEnumWindowsInZOrder.mockReturnValue([zrow(67756n, "XBOX Console"), zrow(67686n, "XBOX Accessories"), zrow(500n, "Notepad")]);
+    mockGetWindowRectByHwnd.mockReturnValue({ x: 10, y: 20, width: 300, height: 200 });
+    mockCaptureWindowBackground.mockClear();
+    mockCaptureWindowBackground.mockResolvedValue({ base64: B64, mimeType: "image/png", width: 300, height: 200 });
+    const result = await screenshotBgHandler({ windowTitle: "XBOX", maxDimension: 768, dotByDot: false, grayscale: false, webpQuality: 60, fullContent: true } as never);
+    expect(mockCaptureWindowBackground.mock.calls[0][0]).toBe(67756n);
+    const text = textOf(result as never);
+    expect(text).toContain('2 windows match \\"XBOX\\"');
+    expect(text).toContain('XBOX Accessories\\" (hwnd 67686)');
+    expect(text).toContain("Pass hwnd");
+    expect(text).not.toContain("Notepad");
+  });
+
+  it("counts the window it captured even when the matcher leaves it out (an owned window; win2 on #924)", async () => {
+    mockResolveWindowTarget.mockResolvedValue(null);
+    // nut-js lists the owned window first; the resolver's matcher (owned left out) sees only the other.
+    mockGetWindows.mockResolvedValue([win(13569274, "XBOX owned"), win(67756, "XBOX Console")]);
+    mockGetWindowTitleW.mockImplementation((h: bigint) => (h === 13569274n ? "XBOX owned" : "XBOX Console"));
+    mockEnumWindowsInZOrder.mockReturnValue([zrow(67756n, "XBOX Console")]);
+    mockGetWindowRectByHwnd.mockReturnValue({ x: 10, y: 20, width: 300, height: 200 });
+    mockCaptureWindowBackground.mockResolvedValue({ base64: B64, mimeType: "image/png", width: 300, height: 200 });
+    const result = await screenshotBgHandler({ windowTitle: "XBOX", maxDimension: 768, dotByDot: false, grayscale: false, webpQuality: 60, fullContent: true } as never);
+    const text = textOf(result as never);
+    expect(text).toContain('2 windows match \\"XBOX\\"');
+    expect(text).toContain("(hwnd 13569274), not ");
+  });
+
+  it("says nothing when the title matched one window", async () => {
+    mockResolveWindowTarget.mockResolvedValue(null);
+    mockGetWindows.mockResolvedValue([win(67756, "XBOX Console"), win(500, "Notepad")]);
+    mockGetWindowTitleW.mockImplementation(titleOf);
+    mockEnumWindowsInZOrder.mockReturnValue([zrow(67756n, "XBOX Console"), zrow(500n, "Notepad")]);
+    mockGetWindowRectByHwnd.mockReturnValue({ x: 10, y: 20, width: 300, height: 200 });
+    mockCaptureWindowBackground.mockResolvedValue({ base64: B64, mimeType: "image/png", width: 300, height: 200 });
+    const result = await screenshotBgHandler({ windowTitle: "XBOX", maxDimension: 768, dotByDot: false, grayscale: false, webpQuality: 60, fullContent: true } as never);
+    expect(textOf(result as never)).not.toContain("windows match");
   });
 });
 
@@ -485,6 +558,33 @@ describe("full-screen dot-by-dot disclosure (ADR-031)", () => {
 // Internal #247 (gate 2 on #769): screenshot(detail='ocr') captured and OCRed the window itself,
 // without the OCR entries that refuse a frozen app — so hidden, suspended Settings returned its last
 // frame's words, the account name among them, as the window now.
+describe("detail='ocr' — the language that read (internal #357)", () => {
+  const notepad = { hwnd: 6060n, title: "Notes", zOrder: 0, region: { x: 0, y: 0, width: 300, height: 200 }, isActive: true, isMinimized: false, isMaximized: false, isCloaked: false };
+  it("warns when the language asked for was read by another engine", async () => {
+    mockResolveWindowTarget.mockResolvedValue(null);
+    mockEnumWindowsInZOrder.mockReturnValue([notepad]);
+    mockIsWindowProcessFrozen.mockReset().mockReturnValue(false);
+    mockCaptureWindowBackground.mockReset().mockResolvedValue({ base64: B64, mimeType: "image/png", width: 300, height: 200 });
+    mockRunOcr.mockResolvedValueOnce([]);
+    mockOcrLanguageWarning.mockReturnValueOnce("ocr_language_fallback: no pack for 'en'");
+    const result = await screenshotOcrHandler({ windowTitle: "Notes", language: "en" });
+    const body = JSON.parse((result.content[0] as { text: string }).text);
+    expect(mockOcrLanguageWarning).toHaveBeenCalledWith("en");
+    expect(body.hints?.warnings).toContain("ocr_language_fallback: no pack for 'en'");
+  });
+  it("adds no warning when the engine was the one asked for (control)", async () => {
+    mockResolveWindowTarget.mockResolvedValue(null);
+    mockEnumWindowsInZOrder.mockReturnValue([notepad]);
+    mockIsWindowProcessFrozen.mockReset().mockReturnValue(false);
+    mockCaptureWindowBackground.mockReset().mockResolvedValue({ base64: B64, mimeType: "image/png", width: 300, height: 200 });
+    mockRunOcr.mockResolvedValueOnce([]);
+    mockOcrLanguageWarning.mockReturnValueOnce(null);
+    const result = await screenshotOcrHandler({ windowTitle: "Notes", language: "ja" });
+    const body = JSON.parse((result.content[0] as { text: string }).text);
+    expect(body.hints).toBeUndefined();
+  });
+});
+
 describe("detail='ocr' — a frozen window is not captured (internal #247)", () => {
   const settings = { hwnd: 527016n, title: "Settings", zOrder: 0, region: { x: 0, y: 1, width: 884, height: 591 }, isActive: false, isMinimized: false, isMaximized: false, isCloaked: true };
 
@@ -525,5 +625,285 @@ describe("detail='ocr' — a frozen window is not captured (internal #247)", () 
 
     await screenshotOcrHandler({ windowTitle: "Settings", language: "ja" });
     expect(mockCaptureWindowBackground).toHaveBeenCalledTimes(1);
+  });
+});
+
+// internal #229: the terminal guard is decided by the window's class, not the owning process.
+describe("screenshot(detail:'text') terminal guard by window class (internal #229)", () => {
+  const con = { hwnd: 4242n, title: "k918-con", region: { x: 0, y: 0, width: 400, height: 300 }, zOrder: 0, isActive: true, isMinimized: false, isMaximized: false, isCloaked: false };
+  it("takes a ConsoleWindowClass window down the terminal road", async () => {
+    mockResolveWindowTarget.mockResolvedValue(null);
+    mockEnumWindowsInZOrder.mockReturnValue([con]);
+    mockIsWindowProcessFrozen.mockReset().mockReturnValue(false);
+    mockGetWindowClassName.mockReturnValue("ConsoleWindowClass");
+    mockGetTextViaTextPattern.mockResolvedValue("C:\\> dir");
+    const result = await screenshotHandler({ ...baseArgs, windowTitle: "k918-con", detail: "text" });
+    const body = JSON.parse((result.content[0] as { text: string }).text);
+    expect(body.hints?.terminalGuard).toBe(true);
+    expect(body.textContent).toContain("dir");
+    expect(mockGetWindowClassName).toHaveBeenCalledWith(4242n);
+  });
+
+  it("lists the controls of a form a shell owns, instead of taking it down the terminal road", async () => {
+    // Owned by pwsh, which the old process-name rule took for a terminal (win2's #229 fixture).
+    mockResolveWindowTarget.mockResolvedValue(null);
+    mockEnumWindowsInZOrder.mockReturnValue([{ ...con, title: "k918-form" }]);
+    mockIsWindowProcessFrozen.mockReset().mockReturnValue(false);
+    mockGetWindowClassName.mockReturnValue("WindowsForms10.Window.8.app.0.2bf8098_r6_ad1");
+    mockGetTextViaTextPattern.mockClear();
+    mockGetUiElements.mockResolvedValue({
+      windowTitle: "k918-form",
+      windowClassName: "WindowsForms10.Window.8.app.0.2bf8098_r6_ad1",
+      windowRect: { x: 0, y: 0, width: 400, height: 300 },
+      elementCount: 1,
+      elements: [{ name: "Submit", controlType: "Button", automationId: "submit", isEnabled: true, boundingRect: { x: 20, y: 40, width: 80, height: 24 }, patterns: ["InvokePattern"], depth: 1 }],
+    });
+    // ocrFallback "never": the UIA road only (one element would otherwise read as sparse and try OCR).
+    const result = await screenshotHandler({ ...baseArgs, windowTitle: "k918-form", detail: "text", ocrFallback: "never" });
+    const body = JSON.parse((result.content[0] as { text: string }).text);
+    expect(body.hints?.terminalGuard).toBeUndefined();
+    expect(mockGetTextViaTextPattern).not.toHaveBeenCalled();
+    expect(JSON.stringify(body.actionable)).toContain("Submit");
+  });
+  // internal #362: an untitled console (conhost started directly) reached by its handle.
+  const other = { ...con, hwnd: 7000n, title: "Notepad", zOrder: 0 };
+  const untitled = { ...con, hwnd: 5151n, title: "", zOrder: 1, isActive: false };
+  it("takes an untitled console reached by hwnd down the terminal road, reading that window (internal #362)", async () => {
+    mockResolveWindowTarget.mockResolvedValue({ title: "", hwnd: 5151n, warnings: [] });
+    mockEnumWindowsInZOrder.mockReturnValue([other, untitled]);
+    mockIsWindowProcessFrozen.mockReset().mockReturnValue(false);
+    mockGetWindowClassName.mockImplementation((h: bigint) => (h === 5151n ? "ConsoleWindowClass" : "Notepad"));
+    mockGetTextViaTextPattern.mockReset().mockResolvedValue("C:\\> dir");
+    const result = await screenshotHandler({ ...baseArgs, hwnd: "5151", detail: "text" });
+    const body = JSON.parse((result.content[0] as { text: string }).text);
+    expect(body.hints?.terminalGuard).toBe(true);
+    expect(body.textContent).toContain("dir");
+    expect(body.windows).toBeUndefined();
+    expect(mockGetTextViaTextPattern).toHaveBeenCalledWith("", undefined, { pinnedHwnd: 5151n });
+  });
+  it("reads the resolved one of two same-titled consoles (internal #362)", async () => {
+    const twin = { ...con, hwnd: 4343n, zOrder: 1, isActive: false };
+    mockResolveWindowTarget.mockResolvedValue({ title: "k918-con", hwnd: 4343n, warnings: [] });
+    mockEnumWindowsInZOrder.mockReturnValue([con, twin]);
+    mockIsWindowProcessFrozen.mockReset().mockReturnValue(false);
+    mockGetWindowClassName.mockReturnValue("ConsoleWindowClass");
+    mockGetTextViaTextPattern.mockReset().mockResolvedValue("C:\\> dir");
+    await screenshotHandler({ ...baseArgs, hwnd: "4343", detail: "text" });
+    expect(mockGetTextViaTextPattern).toHaveBeenCalledWith("k918-con", undefined, { pinnedHwnd: 4343n });
+  });
+  it("observes a console named by hwnd under its handle, so a same-titled twin is not a restart (internal #362)", async () => {
+    const a = { ...con, hwnd: 8101n, title: "k960-twin", zOrder: 0 };
+    const b = { ...con, hwnd: 8102n, title: "k960-twin", zOrder: 1, isActive: false };
+    mockEnumWindowsInZOrder.mockReturnValue([a, b]);
+    mockIsWindowProcessFrozen.mockReset().mockReturnValue(false);
+    mockGetWindowClassName.mockReturnValue("ConsoleWindowClass");
+    mockGetWindowProcessId.mockImplementation((h: bigint) => (h === 8101n ? 5001 : 5002));
+    mockGetProcessIdentityByPid.mockImplementation((pid: number) => ({ pid, processName: "cmd", processStartTimeMs: pid }));
+    mockGetTextViaTextPattern.mockReset().mockResolvedValue("x");
+    try {
+      mockResolveWindowTarget.mockResolvedValue({ title: "k960-twin", hwnd: 8101n, warnings: [] });
+      await screenshotHandler({ ...baseArgs, hwnd: "8101", detail: "text" });
+      mockEnumWindowsInZOrder.mockReturnValue([b]); // A closed in between
+      mockResolveWindowTarget.mockResolvedValue({ title: "k960-twin", hwnd: 8102n, warnings: [] });
+      const result = await screenshotHandler({ ...baseArgs, hwnd: "8102", detail: "text" });
+      const body = JSON.parse((result.content[0] as { text: string }).text);
+      expect(JSON.stringify(body.hints)).not.toContain("process_restarted");
+      expect(body.hints?.target?.pid).toBe(5002);
+    } finally {
+      mockGetWindowProcessId.mockReset().mockReturnValue(1234);
+      mockGetProcessIdentityByPid.mockReset().mockReturnValue({ pid: 1234, processName: "pwsh", processStartTimeMs: 100 });
+    }
+  });
+  it("keeps @active on the title's restart question (control, codex on #960)", async () => {
+    const r1 = { ...con, hwnd: 8201n, title: "k960-active", zOrder: 0 };
+    const r2 = { ...con, hwnd: 8202n, title: "k960-active", zOrder: 0 };
+    mockIsWindowProcessFrozen.mockReset().mockReturnValue(false);
+    mockGetWindowClassName.mockReturnValue("ConsoleWindowClass");
+    mockGetWindowProcessId.mockImplementation((h: bigint) => (h === 8201n ? 6001 : 6002));
+    mockGetProcessIdentityByPid.mockImplementation((pid: number) => ({ pid, processName: "cmd", processStartTimeMs: pid }));
+    mockGetTextViaTextPattern.mockReset().mockResolvedValue("x");
+    try {
+      mockEnumWindowsInZOrder.mockReturnValue([r1]);
+      mockResolveWindowTarget.mockResolvedValue({ title: "k960-active", hwnd: 8201n, warnings: [] });
+      await screenshotHandler({ ...baseArgs, windowTitle: "@active", detail: "text" });
+      mockEnumWindowsInZOrder.mockReturnValue([r2]); // the terminal restarted: new window, new process
+      mockResolveWindowTarget.mockResolvedValue({ title: "k960-active", hwnd: 8202n, warnings: [] });
+      const result = await screenshotHandler({ ...baseArgs, windowTitle: "@active", detail: "text" });
+      const body = JSON.parse((result.content[0] as { text: string }).text);
+      expect(JSON.stringify(body.hints)).toContain("process_restarted");
+    } finally {
+      mockGetWindowProcessId.mockReset().mockReturnValue(1234);
+      mockGetProcessIdentityByPid.mockReset().mockReturnValue({ pid: 1234, processName: "pwsh", processStartTimeMs: 100 });
+    }
+  });
+  it("reads a non-terminal window given by hwnd from that handle, its identity and its tree (internal #393)", async () => {
+    // Before #393 the tree was read by title, so the first same-titled window answered for the one named.
+    const a = { ...con, hwnd: 9101n, title: "notes.txt", zOrder: 0 };
+    const b = { ...con, hwnd: 9102n, title: "notes.txt", zOrder: 1, isActive: false };
+    mockResolveWindowTarget.mockResolvedValue({ title: "notes.txt", hwnd: 9102n, warnings: [] });
+    mockEnumWindowsInZOrder.mockReturnValue([a, b]);
+    mockIsWindowProcessFrozen.mockReset().mockReturnValue(false);
+    mockGetWindowClassName.mockReturnValue("Notepad");
+    mockGetTextViaTextPattern.mockClear();
+    mockGetUiElements.mockResolvedValue({
+      windowTitle: "notes.txt", windowClassName: "Notepad", windowRect: { x: 0, y: 0, width: 400, height: 300 }, elementCount: 1,
+      elements: [{ name: "Save", controlType: "Button", automationId: "save", isEnabled: true, boundingRect: { x: 20, y: 40, width: 80, height: 24 }, patterns: ["InvokePattern"], depth: 1 }],
+    });
+    mockGetUiElements.mockClear();
+    const result = await screenshotHandler({ ...baseArgs, hwnd: "9102", detail: "text", ocrFallback: "never" });
+    const body = JSON.parse((result.content[0] as { text: string }).text);
+    expect(body.hints?.terminalGuard).toBeUndefined();
+    expect(mockGetTextViaTextPattern).not.toHaveBeenCalled();
+    expect(body.hints?.target?.hwnd).toBe("9102");
+    expect(mockGetUiElements.mock.calls[0]?.[4]).toMatchObject({ pinnedHwnd: 9102n });
+  });
+  it("reads an untitled window that is not a terminal by its handle, not the window list (internal #393)", async () => {
+    mockResolveWindowTarget.mockResolvedValue({ title: "", hwnd: 5151n, warnings: [] });
+    mockEnumWindowsInZOrder.mockReturnValue([other, untitled]);
+    mockIsWindowProcessFrozen.mockReset().mockReturnValue(false);
+    mockGetWindowClassName.mockReturnValue("Notepad");
+    mockGetTextViaTextPattern.mockReset();
+    mockGetUiElements.mockClear().mockResolvedValue({
+      windowTitle: "", windowClassName: "Notepad", windowRect: { x: 0, y: 0, width: 400, height: 300 }, elementCount: 1,
+      elements: [{ name: "OK", controlType: "Button", automationId: "ok", isEnabled: true, boundingRect: { x: 20, y: 40, width: 80, height: 24 }, patterns: ["InvokePattern"], depth: 1 }],
+    });
+    const result = await screenshotHandler({ ...baseArgs, hwnd: "5151", detail: "text", ocrFallback: "never" });
+    const body = JSON.parse((result.content[0] as { text: string }).text);
+    expect(mockGetTextViaTextPattern).not.toHaveBeenCalled();
+    expect(body.windows).toBeUndefined();
+    expect(JSON.stringify(body.actionable)).toContain("OK");
+    expect(mockGetUiElements.mock.calls[0]?.[4]).toMatchObject({ pinnedHwnd: 5151n });
+  });
+
+  it("captures an untitled window named by hwnd as itself, not the whole screen (internal #393)", async () => {
+    mockResolveWindowTarget.mockResolvedValue({ title: "", hwnd: 5151n, warnings: [] });
+    mockEnumWindowsInZOrder.mockReturnValue([other]);
+    mockGetWindowRectByHwnd.mockReturnValue({ x: 30, y: 40, width: 320, height: 200 });
+    mockIsWindowProcessFrozen.mockReset().mockReturnValue(false);
+    mockCaptureWindowWithFallback.mockReset().mockResolvedValue({ base64: B64, mimeType: "image/png", width: 320, height: 200, source: "printwindow" });
+    await screenshotHandler({ ...baseArgs, hwnd: "5151", detail: "image", confirmImage: false });
+    expect(mockCaptureWindowWithFallback).toHaveBeenCalledWith(5151n, { x: 30, y: 40, width: 320, height: 200 }, expect.anything());
+  });
+
+  it("OCRs a window named by hwnd by that handle when its UIA is sparse (internal #393)", async () => {
+    const a = { ...con, hwnd: 9201n, title: "same", zOrder: 0 };
+    const b = { ...con, hwnd: 9202n, title: "same", zOrder: 1, isActive: false };
+    mockResolveWindowTarget.mockResolvedValue({ title: "same", hwnd: 9202n, warnings: [] });
+    mockEnumWindowsInZOrder.mockReturnValue([a, b]);
+    mockIsWindowProcessFrozen.mockReset().mockReturnValue(false);
+    mockGetWindowClassName.mockReturnValue("SomeApp");
+    mockGetUiElements.mockClear().mockResolvedValue({ windowTitle: "same", windowClassName: "SomeApp", windowRect: b.region, elementCount: 0, elements: [] });
+    mockRecognizeWindowByHwnd.mockReset().mockResolvedValue({ words: [], origin: { x: 0, y: 0 } });
+    mockRecognizeWindow.mockReset();
+    await screenshotHandler({ ...baseArgs, hwnd: "9202", detail: "text" });
+    expect(mockRecognizeWindowByHwnd).toHaveBeenCalledWith(9202n, b.region, "ja");
+    expect(mockRecognizeWindow).not.toHaveBeenCalled();
+  });
+
+  it("observes a non-terminal window named by hwnd under its handle, so a twin that closed is not a restart (internal #393)", async () => {
+    const a = { ...con, hwnd: 9301n, title: "twin.txt", zOrder: 0 };
+    const b = { ...con, hwnd: 9302n, title: "twin.txt", zOrder: 1, isActive: false };
+    mockIsWindowProcessFrozen.mockReset().mockReturnValue(false);
+    mockGetWindowClassName.mockReturnValue("Notepad");
+    mockGetWindowProcessId.mockImplementation((h: bigint) => (h === 9301n ? 7001 : 7002));
+    mockGetProcessIdentityByPid.mockImplementation((pid: number) => ({ pid, processName: "notepad", processStartTimeMs: pid }));
+    mockGetUiElements.mockResolvedValue({ windowTitle: "twin.txt", windowClassName: "Notepad", windowRect: a.region, elementCount: 6, elements: [] });
+    try {
+      mockEnumWindowsInZOrder.mockReturnValue([a, b]);
+      mockResolveWindowTarget.mockResolvedValue({ title: "twin.txt", hwnd: 9301n, warnings: [] });
+      await screenshotHandler({ ...baseArgs, hwnd: "9301", detail: "text", ocrFallback: "never" });
+      mockEnumWindowsInZOrder.mockReturnValue([b]); // A closed
+      mockResolveWindowTarget.mockResolvedValue({ title: "twin.txt", hwnd: 9302n, warnings: [] });
+      const result = await screenshotHandler({ ...baseArgs, hwnd: "9302", detail: "text", ocrFallback: "never" });
+      const body = JSON.parse((result.content[0] as { text: string }).text);
+      expect(JSON.stringify(body.hints)).not.toContain("process_restarted");
+    } finally {
+      mockGetWindowProcessId.mockReset().mockReturnValue(1234);
+      mockGetProcessIdentityByPid.mockReset().mockReturnValue({ pid: 1234, processName: "pwsh", processStartTimeMs: 100 });
+    }
+  });
+
+  it("finds a window named by title by its title, and reads the one it found (internal #393)", async () => {
+    // The tree is scoped to the window the title found, so the cache is never keyed by an unscoped read
+    // that UIA may have resolved to a twin (gate 2 on #963).
+    const second = { ...other, hwnd: 7001n, zOrder: 1 };
+    mockResolveWindowTarget.mockResolvedValue(null);
+    mockEnumWindowsInZOrder.mockReturnValue([other, second]);
+    mockIsWindowProcessFrozen.mockReset().mockReturnValue(false);
+    mockGetWindowClassName.mockReturnValue("Notepad");
+    mockGetUiElements.mockClear();
+    await screenshotHandler({ ...baseArgs, windowTitle: "Notepad", detail: "text", ocrFallback: "never" });
+    expect(mockGetUiElements.mock.calls[0]?.[4]).toMatchObject({ pinnedHwnd: other.hwnd });
+  });
+
+  it("OCRs the window a title found by its handle, as its tree was read (agy on #963)", async () => {
+    mockResolveWindowTarget.mockResolvedValue(null);
+    mockEnumWindowsInZOrder.mockReturnValue([other]);
+    mockIsWindowProcessFrozen.mockReset().mockReturnValue(false);
+    mockGetWindowClassName.mockReturnValue("SomeApp");
+    mockGetUiElements.mockClear().mockResolvedValue({ windowTitle: "Notepad", windowClassName: "SomeApp", windowRect: other.region, elementCount: 6, elements: [] });
+    mockRecognizeWindowByHwnd.mockReset().mockResolvedValue({ words: [], origin: { x: 0, y: 0 } });
+    mockRecognizeWindow.mockReset();
+    await screenshotHandler({ ...baseArgs, windowTitle: "Notepad", detail: "text", ocrFallback: "always" });
+    expect(mockRecognizeWindowByHwnd).toHaveBeenCalledWith(other.hwnd, other.region, "ja");
+    expect(mockRecognizeWindow).not.toHaveBeenCalled();
+  });
+
+  it("files no homing snapshot under a title for a same-titled twin named by hwnd (gate 2 on #963)", async () => {
+    const a = { ...con, hwnd: 9401n, title: "dup.txt", zOrder: 0, region: { x: 0, y: 0, width: 400, height: 300 } };
+    const b = { ...con, hwnd: 9402n, title: "dup.txt", zOrder: 1, isActive: false, region: { x: 500, y: 0, width: 400, height: 300 } };
+    mockResolveWindowTarget.mockResolvedValue({ title: "dup.txt", hwnd: 9402n, warnings: [] });
+    mockEnumWindowsInZOrder.mockReturnValue([a, b]);
+    mockIsWindowProcessFrozen.mockReset().mockReturnValue(false);
+    mockGetWindowClassName.mockReturnValue("Notepad");
+    mockSaveSnapshot.mockClear();
+    await screenshotHandler({ ...baseArgs, hwnd: "9402", detail: "text", ocrFallback: "never" });
+    expect(mockSaveSnapshot).not.toHaveBeenCalled();
+  });
+
+  it("does not OCR a window found by title when the named handle cannot be placed (gate 2 on #963)", async () => {
+    mockResolveWindowTarget.mockResolvedValue({ title: "gone.txt", hwnd: 9501n, warnings: [] });
+    mockEnumWindowsInZOrder.mockReturnValue([{ ...other, title: "gone.txt" }]);
+    mockGetWindowRectByHwnd.mockReturnValue(null);
+    mockIsWindowProcessFrozen.mockReset().mockReturnValue(false);
+    mockGetWindowClassName.mockReturnValue("SomeApp");
+    mockGetUiElements.mockClear().mockResolvedValue({ windowTitle: "gone.txt", windowClassName: "SomeApp", windowRect: other.region, elementCount: 6, elements: [] });
+    mockRecognizeWindow.mockReset();
+    mockRecognizeWindowByHwnd.mockReset();
+    const result = await screenshotHandler({ ...baseArgs, hwnd: "9501", detail: "text", ocrFallback: "always" });
+    const body = JSON.parse((result.content[0] as { text: string }).text);
+    expect(mockRecognizeWindow).not.toHaveBeenCalled();
+    expect(JSON.stringify(body.hints?.warnings)).toContain("target_rect_unreadable:");
+  });
+
+  it("answers WindowNotFound for an image of a named handle it cannot place, not a same-titled window (gate 2 on #963)", async () => {
+    mockResolveWindowTarget.mockResolvedValue({ title: "gone.txt", hwnd: 9501n, warnings: [] });
+    mockEnumWindowsInZOrder.mockReturnValue([{ ...other, title: "gone.txt" }]);
+    mockGetWindowRectByHwnd.mockReturnValue(null);
+    mockCaptureWindowWithFallback.mockReset();
+    const result = await screenshotHandler({ ...baseArgs, hwnd: "9501", detail: "image", confirmImage: false });
+    const body = JSON.parse((result.content[0] as { text: string }).text);
+    expect(body.ok).toBe(false);
+    expect(JSON.stringify(body)).toContain('no visible window with hwnd \\"9501\\"');
+    expect(mockCaptureWindowWithFallback).not.toHaveBeenCalled();
+  });
+
+  it("OCRs (detail:'ocr') the twin named by hwnd, not the first window with its title (gate 2 on #963)", async () => {
+    const a = { ...con, hwnd: 9601n, title: "same.txt", zOrder: 0 };
+    const b = { ...con, hwnd: 9602n, title: "same.txt", zOrder: 1, isActive: false };
+    mockResolveWindowTarget.mockResolvedValue({ title: "same.txt", hwnd: 9602n, warnings: [] });
+    mockEnumWindowsInZOrder.mockReturnValue([a, b]);
+    mockIsWindowProcessFrozen.mockReset().mockReturnValue(false);
+    mockCaptureWindowBackground.mockReset().mockRejectedValue(new Error("stop: reached the capture"));
+    await screenshotOcrHandler({ windowTitle: "", hwnd: "9602", language: "ja" });
+    expect(mockCaptureWindowBackground).toHaveBeenCalledWith(9602n, expect.anything());
+  });
+
+  it("takes an untitled window named by hwnd on detail:'som' (gate 2 on #963)", async () => {
+    mockResolveWindowTarget.mockResolvedValue({ title: "", hwnd: 5151n, warnings: [] });
+    mockEnumWindowsInZOrder.mockReturnValue([other]);
+    mockIsWindowProcessFrozen.mockReset().mockReturnValue(false);
+    const result = await screenshotHandler({ ...baseArgs, hwnd: "5151", detail: "som" });
+    expect((result.content[0] as { text: string }).text).not.toContain("requires windowTitle or hwnd");
   });
 });

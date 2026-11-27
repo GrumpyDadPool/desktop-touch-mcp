@@ -109,6 +109,12 @@ pub(crate) fn value_text(e: &AXUIElement) -> Option<String> {
 /// the whole text: writing it back with something added would delete the rest (codex, #782).
 pub(crate) fn value_text_marked(e: &AXUIElement) -> Option<(String, bool)> {
     let v = attr(e, "AXValue").ok()?;
+    value_text_of(&v)
+}
+
+/// An `AXValue` already read, rendered as `value_text_marked` renders it (internal #259: the twin
+/// count converts the value it read once, rather than reading it again — gate 2 on #927).
+fn value_text_of(v: &CFType) -> Option<(String, bool)> {
     let s = if let Some(s) = v.downcast_ref::<CFString>() {
         s.to_string()
     } else if let Some(n) = v.downcast_ref::<CFNumber>() {
@@ -161,6 +167,13 @@ fn attr_opt(e: &AXUIElement, name: &'static str) -> Result<Option<CFRetained<CFT
         Err(AXError::Failure) if name == "AXSubrole" => Ok(None),
         Err(err) => Err(err),
     }
+}
+
+/// Whether a text field stands for a file: it carries `AXFilename` (a Finder name cell). A write
+/// to such a field changes only what the window shows, never the file's name (internal #256).
+/// Fails when the read failed rather than when the attribute is absent.
+fn names_a_file(e: &AXUIElement) -> Result<bool, AXError> {
+    Ok(attr_opt(e, "AXFilename")?.is_some())
 }
 
 /// `attr_string`, failing when the read failed rather than when the attribute is absent.
@@ -319,6 +332,175 @@ fn element_key(e: &AXUIElement) -> String {
     )
 }
 
+unsafe extern "C" {
+    fn dlsym(handle: *mut std::ffi::c_void, symbol: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+}
+
+/// HIServices' own lookup from an AX element to its CGWindowID: not in the public headers, though
+/// window managers have long used it. Looked up at run time, so a macOS without it costs only
+/// targeting by window id, not the whole addon (gate 2 on #928).
+type GetWindowFn = unsafe extern "C" fn(*const AXUIElement, *mut u32) -> AXError;
+
+fn get_window_fn() -> Option<GetWindowFn> {
+    static F: std::sync::OnceLock<Option<GetWindowFn>> = std::sync::OnceLock::new();
+    *F.get_or_init(|| {
+        // RTLD_DEFAULT: every image loaded, ApplicationServices among them.
+        let p = unsafe { dlsym(-2isize as *mut std::ffi::c_void, c"_AXUIElementGetWindow".as_ptr()) };
+        (!p.is_null()).then(|| unsafe { std::mem::transmute::<*mut std::ffi::c_void, GetWindowFn>(p) })
+    })
+}
+
+/// The CGWindowID of an AX window or sheet: the `windowId` the window list and screenshot report,
+/// which stays the same while the app retitles the window (internal #265; measured 2026-11-10: a
+/// Finder window kept 9199 from ダウンロード to 書類 and back, a TextEdit window kept 9451 when
+/// autosave named it after its first line, and TextEdit's save sheet answered its own 9463).
+/// `None` for an element that is not a window (Finder's desktop answers kAXErrorIllegalArgument).
+/// `window_id`, failing when the lookup failed rather than when the element is not a window
+/// (kAXErrorIllegalArgument, as Finder's desktop answers).
+fn window_id_strict(e: &AXUIElement) -> Result<Option<u32>, AXError> {
+    let Some(f) = get_window_fn() else { return Ok(None) };
+    let mut id: u32 = 0;
+    match unsafe { f(e as *const AXUIElement, &mut id) } {
+        AXError::Success => Ok((id != 0).then_some(id)),
+        AXError::IllegalArgument | AXError::NoValue | AXError::AttributeUnsupported => Ok(None),
+        err => Err(err),
+    }
+}
+
+type Root = (String, CFRetained<AXUIElement>);
+
+/// Where a read by window id starts: the element that is the window — a root, or a sheet with an
+/// id of its own under one — at its path, and the root it is under (whose key its elements carry).
+struct WindowStart {
+    path: String,
+    element: CFRetained<AXUIElement>,
+    /// The root the element is, or is under: `None` when the element is the root itself.
+    under: Option<CFRetained<AXUIElement>>,
+}
+
+/// What a read by window id walks: the element that is the window `id`, and the menu bar when it was
+/// asked for — nothing when the window is not found, so a missing window gets no walk of the bar
+/// (agy on #928). The last value says a read failed where it could have changed the answer: nothing
+/// matched (the window may be the root or sheet that did not answer), or the menu bar was asked for
+/// and a root that is not a window did not say its role.
+///
+/// Each root's own id is asked first, one message a root; only a root that is not a window is asked
+/// its role, for the menu bar. Only when no root is the window are the roots' direct children asked
+/// for a sheet (TextEdit's save sheet is a direct child of its window, measured 2026-11-10), and the
+/// walk then starts at the sheet, so its window's other content cannot spend the budget first. A
+/// child that fails to answer is passed over, not the end of the scan: right after キャンセル the
+/// closing sheet is such a child. Every message waits at most the time left, and the scan stops once
+/// `late()` says the budget is spent (codex and gate 2 on #928); the caller then stops the walk.
+fn window_roots(
+    roots: Vec<Root>,
+    id: u32,
+    include_menu_bar: bool,
+    timeout_secs: f32,
+    left: &dyn Fn() -> f32,
+    late: &dyn Fn() -> bool,
+) -> (Option<WindowStart>, Option<Root>, bool) {
+    let mut found: Option<WindowStart> = None;
+    let mut bar: Option<Root> = None;
+    let mut missed = false;
+    let mut bar_unknown = false;
+    let mut rest: Vec<Root> = Vec::new();
+    let is_bar = |r: &AXUIElement, bar_unknown: &mut bool| -> bool {
+        unsafe { r.set_messaging_timeout(timeout_secs.min(left())) };
+        match attr_string_strict(r, "AXRole") {
+            Ok(role) => role.as_deref() == Some("AXMenuBar"),
+            Err(_) => {
+                *bar_unknown = true;
+                false
+            }
+        }
+    };
+    for (rid, r) in roots {
+        if late() {
+            break;
+        }
+        if found.is_some() {
+            if !include_menu_bar || bar.is_some() {
+                break;
+            }
+            if is_bar(&r, &mut bar_unknown) {
+                bar = Some((rid, r));
+            }
+            continue;
+        }
+        unsafe { r.set_messaging_timeout(timeout_secs.min(left())) };
+        match window_id_strict(&r) {
+            Ok(Some(w)) if w == id => {
+                found = Some(WindowStart { path: rid, element: r, under: None });
+                continue;
+            }
+            // Another window: not the menu bar (TextEdit's menu bar answers the lookup with
+            // kAXErrorIllegalArgument, measured 2026-11-10), and a sheet of this window may be under it.
+            Ok(Some(_)) => {
+                rest.push((rid, r));
+                continue;
+            }
+            Ok(None) => {}
+            Err(_) => missed = true,
+        }
+        if late() {
+            break;
+        }
+        if include_menu_bar && bar.is_none() && is_bar(&r, &mut bar_unknown) {
+            bar = Some((rid, r));
+            continue;
+        }
+        rest.push((rid, r));
+    }
+    if found.is_none() {
+        'roots: for (rid, r) in rest {
+            if late() {
+                break 'roots;
+            }
+            unsafe { r.set_messaging_timeout(timeout_secs.min(left())) };
+            let Some(kids) = children_read(&r, timeout_secs.min(left())) else {
+                missed = true;
+                continue;
+            };
+            for (k, kid) in kids.into_iter().enumerate() {
+                if late() {
+                    break 'roots;
+                }
+                unsafe { kid.set_messaging_timeout(timeout_secs.min(left())) };
+                match attr_string_strict(&kid, "AXRole") {
+                    Ok(Some(role)) if role == "AXSheet" => {}
+                    Ok(_) => continue,
+                    Err(_) => {
+                        missed = true;
+                        continue;
+                    }
+                }
+                unsafe { kid.set_messaging_timeout(timeout_secs.min(left())) };
+                match window_id_strict(&kid) {
+                    Ok(Some(w)) if w == id => {
+                        found = Some(WindowStart { path: format!("{rid}.{k}"), element: kid, under: Some(r.clone()) });
+                        break 'roots;
+                    }
+                    Ok(_) => {}
+                    Err(_) => missed = true,
+                }
+            }
+        }
+    }
+    // Out of time before the window was found: what was not asked may have been it.
+    if found.is_none() && late() {
+        missed = true;
+    }
+    match found {
+        // Window ids are one window each: once it is found, a root that did not answer cannot change
+        // the answer — unless it may have been the menu bar (gate 2 on #928).
+        Some(w) => {
+            let bar_missed = include_menu_bar && bar_unknown && bar.is_none();
+            (Some(w), bar, bar_missed)
+        }
+        None => (None, None, missed),
+    }
+}
+
 pub(crate) fn root_key(e: &AXUIElement) -> String {
     let frame = frame(e)
         .map(|f| format!("{},{},{},{}", f.x, f.y, f.width, f.height))
@@ -426,6 +608,10 @@ pub struct MacAxTreeOptions {
     /// after every read, roots included, and no message waits past it, so
     /// the overrun is one message at most.
     pub max_ms: Option<u32>,
+    /// Walk only the element that is this window (a CGWindowID): a root, or a sheet with an id of its
+    /// own under one, plus the menu bar when asked (internal #265). That element then carries
+    /// `window_id`; no other does.
+    pub window_id: Option<u32>,
 }
 
 #[napi_derive::napi(object)]
@@ -451,7 +637,21 @@ pub struct MacAxElement {
     pub focused: Option<bool>,
     pub actions: Vec<String>,
     pub value_settable: bool,
+    /// A text field that stands for a file (it carries `AXFilename`), such as a Finder name cell.
+    /// Writing its value changes only what the window shows, never the file's name (internal #256).
+    /// Asked only of elements whose value is settable: `Some(true)` when it names a file, `None`
+    /// otherwise (and when the read failed, which marks the tree `read_incomplete`).
+    pub names_file: Option<bool>,
+    /// The name macOS gives a title-bar button in the app's language (`AXRoleDescription`, e.g.
+    /// "閉じるボタン" for an app running in Japanese): those carry no title or description of their
+    /// own (internal #264). Read for the close, minimize, zoom and full-screen buttons only — the
+    /// subroles of `WINDOW_BUTTONS` in src/tools/mac/ax-provider.ts; `None` elsewhere.
+    pub role_description: Option<String>,
     pub child_count: u32,
+    /// In a read by window id: on the one element that is that window (a root, or a sheet with an
+    /// id of its own), its CGWindowID, the `windowId` of the window list (internal #265). `None` on
+    /// every other element, and in every other read.
+    pub window_id: Option<u32>,
 }
 
 #[napi_derive::napi(object)]
@@ -513,6 +713,23 @@ pub(crate) fn read_tree(opts: &MacAxTreeOptions) -> MacAxTree {
         Err(_) => None,
     };
 
+    // A macOS without the lookup cannot read by window id at all: say so, rather than answer an
+    // empty read the caller would retry (gate 2 on #928).
+    if opts.window_id.is_some() && get_window_fn().is_none() {
+        return MacAxTree {
+            pid: opts.pid,
+            app_title,
+            elements: Vec::new(),
+            truncated: false,
+            stopped_by: None,
+            self_reference: false,
+            read_incomplete: false,
+            display_asleep: display_asleep(),
+            error: Some("window_id_unsupported".to_string()),
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        };
+    }
+
     let deadline = std::time::Duration::from_millis(opts.max_ms.unwrap_or(15_000) as u64);
     let late = || t0.elapsed() >= deadline;
     let left = || deadline.saturating_sub(t0.elapsed()).as_secs_f32().max(0.05);
@@ -528,13 +745,44 @@ pub(crate) fn read_tree(opts: &MacAxTreeOptions) -> MacAxTree {
     let (root_list, mut self_reference) =
         roots(&app, opts.include_menu_bar.unwrap_or(false), timeout.min(left()), &late);
     let mut stack: Vec<Entry> = Vec::new();
-    for (id, e) in root_list {
-        if late() {
-            break;
+    // By window id, only the element that is the window, and the menu bar: the rest are not walked,
+    // so a big app's other windows cannot spend the budget first (gate 2 on #928). The path it starts
+    // at is the one element that carries the id (`window_id`), so the read and the caller agree on
+    // which element is the window without asking again.
+    let mut matched: Option<String> = None;
+    match opts.window_id {
+        Some(wid) => {
+            let (start, bar, unsure) =
+                window_roots(root_list, wid, opts.include_menu_bar == Some(true), timeout, &left, &late);
+            read_incomplete |= unsure;
+            if let Some(w) = start {
+                let root = w.under.clone().unwrap_or_else(|| w.element.clone());
+                unsafe { root.set_messaging_timeout(timeout.min(left())) };
+                let key = std::rc::Rc::new(root_key(&root));
+                let ancestors = match w.under {
+                    Some(under) => vec![app.clone(), under],
+                    None => vec![app.clone()],
+                };
+                matched = Some(w.path.clone());
+                // In walk order (the stack is reversed below): the window, then the menu bar.
+                stack.push((w.path, w.element, ancestors, key));
+                if let Some((bid, b)) = bar {
+                    unsafe { b.set_messaging_timeout(timeout.min(left())) };
+                    let bar_key = std::rc::Rc::new(root_key(&b));
+                    stack.push((bid, b, vec![app.clone()], bar_key));
+                }
+            }
         }
-        unsafe { e.set_messaging_timeout(timeout.min(left())) };
-        let key = std::rc::Rc::new(root_key(&e));
-        stack.push((id, e, vec![app.clone()], key));
+        None => {
+            for (id, e) in root_list {
+                if late() {
+                    break;
+                }
+                unsafe { e.set_messaging_timeout(timeout.min(left())) };
+                let key = std::rc::Rc::new(root_key(&e));
+                stack.push((id, e, vec![app.clone()], key));
+            }
+        }
     }
     if late() {
         stopped_by = Some("max_ms");
@@ -593,6 +841,40 @@ pub(crate) fn read_tree(opts: &MacAxTreeOptions) -> MacAxTree {
         let focused = read!(attr_bool(&e, "AXFocused"));
         let actions = read!(action_names(&e));
         let value_settable = read!(is_settable(&e, "AXValue"));
+        // Asked only of elements whose value can be written: the rest could never offer `type`,
+        // so the walk spends no message on them. A failed read marks the tree incomplete; the
+        // write itself asks again and refuses (`set_value`, `insert_text`).
+        let names_file = if value_settable {
+            match read!(names_a_file(&e)) {
+                Ok(true) => Some(true),
+                Ok(false) => None,
+                Err(_) => {
+                    read_incomplete = true;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        // Asked of the title bar's buttons only, so the walk spends no message on the rest.
+        let role_description = if role == "AXButton"
+            && matches!(
+                subrole.as_deref(),
+                Some("AXCloseButton" | "AXMinimizeButton" | "AXZoomButton" | "AXFullScreenButton")
+            ) {
+            // A failed read marks the tree incomplete, as the identity reads above do (gate 2 on #911).
+            match read!(attr_string_strict(&e, "AXRoleDescription")) {
+                Ok(v) => v.filter(|s| !s.is_empty()),
+                Err(_) => {
+                    read_incomplete = true;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        // The element the read by id started at is the window; nothing is asked for it.
+        let window_id = if matched.as_deref() == Some(id.as_str()) { opts.window_id } else { None };
         elements.push(MacAxElement {
             id: id.clone(),
             root_key: (*key).clone(),
@@ -616,7 +898,10 @@ pub(crate) fn read_tree(opts: &MacAxTreeOptions) -> MacAxTree {
             focused,
             actions,
             value_settable,
+            names_file,
+            role_description,
             child_count: kids.len() as u32,
+            window_id,
         });
         if depth < max_depth {
             let mut chain = ancestors;
@@ -669,6 +954,18 @@ pub struct MacAxTarget {
     /// not the one leased.
     pub relocatable: Option<bool>,
     pub timeout_secs: Option<f64>,
+    /// internal #259 — for an act on a list item (a Finder cell that opens): the name the caller read
+    /// for it, its first child text (`item_name`). Checked on the element found, in the same call and
+    /// just before the action, so a row that now holds another item is refused (`element_changed`),
+    /// never acted on: the element key holds no name (gate 2 on #927).
+    pub expected_item_name: Option<String>,
+    /// internal #271 — for an element that was not the only one of its kind under its root: its
+    /// siblings as read (`sibling_signature`). AX gives an element no identity of its own, so another
+    /// element alike that comes to sit at the same path and frame — the next row's Delete after a row
+    /// above went — passes the role and key checks; its siblings do not. Checked on the element
+    /// found, in the same call and before anything is sent; another, or a read that fails, is
+    /// refused (`element_changed`).
+    pub expected_siblings: Option<String>,
 }
 
 #[napi_derive::napi(object)]
@@ -677,13 +974,19 @@ pub struct MacActResult {
     pub ok: bool,
     /// Why the act was refused or failed: `element_not_found`,
     /// `element_changed`, `modal_blocking`, `action_not_advertised`, `value_not_settable`,
-    /// `selection_not_settable`, `length_unknown`, or the AX error name.
+    /// `selection_not_settable`, `length_unknown`, `names_file` (a write to a field that stands for
+    /// a file, internal #256), `not_applied_after_press` (a web field was pressed to focus it and the
+    /// write after that failed, internal #261), or the AX error name.
     pub reason: Option<String>,
     /// The element's value read back after a write (capped).
     pub value_after: Option<String>,
     pub role: Option<String>,
     /// For `modal_blocking`: `sheet:<title>` or `modal_window:<title>`.
     pub blocker: Option<String>,
+    /// The action or write was sent to the app: `perform` (internal #259), and `set_value` /
+    /// `insert_text` when the write itself answered an error (internal #366). A failure with this set
+    /// happened after the app was asked, so it may have acted; without it nothing was asked.
+    pub performed: Option<bool>,
 }
 
 fn refused(reason: &str) -> MacActResult {
@@ -733,7 +1036,146 @@ fn locate(t: &MacAxTarget) -> Result<CFRetained<AXUIElement>, MacActResult> {
     if let Some(blocker) = modal_blocker(&app, &root, &id, timeout) {
         return Err(MacActResult { role: Some(role), blocker: Some(blocker), ..refused("modal_blocking") });
     }
+    // After the sheet check: a sheet that opened is a child of the window, so it changes the span of
+    // an element right under the window, and the caller must be told to answer it (gate 2 on #930).
+    if let Some(expected) = &t.expected_siblings {
+        // The siblings were read at the leased path: an element found elsewhere (`relocate`) has
+        // others, and is not compared with them (gate 2 on #930; the executor never asks both).
+        let now = if id == t.id {
+            let read = id
+                .rsplit_once('.')
+                .and_then(|(parent, at)| Some((parent, at.parse::<usize>().ok()?)))
+                .and_then(|(parent, at)| siblings_now(&app, parent, at, &e, timeout).ok());
+            // The checks above held the element to the budget; the act that follows gets the
+            // caller's timeout back (gate 2 on #930).
+            unsafe { e.set_messaging_timeout(timeout) };
+            read
+        } else {
+            None
+        };
+        if now.as_deref() != Some(expected.as_str()) {
+            return Err(MacActResult { role: Some(role), ..refused("element_changed") });
+        }
+    }
     Ok(e)
+}
+
+/// internal #271 — one sibling as `sibling_signature` writes it: its role, title and description,
+/// and a static text's value (the row's name, in a list whose rows are flattened into one parent, as
+/// Safari's are), each as its length in characters (Unicode scalar values), a colon, and the text.
+/// Lengths, not separators: a page's text may hold any character, and two spans must not read the
+/// same because one's text holds the separator (gate 2 on #930). src/tools/mac/ax-provider.ts writes
+/// the same from the tree it read (`siblingSignature`); the two must agree character for character.
+pub(crate) fn sibling_entry(role: &str, title: Option<&str>, description: Option<&str>, value: Option<&str>) -> String {
+    let value = if role == "AXStaticText" { value.unwrap_or("") } else { "" };
+    [role, title.unwrap_or(""), description.unwrap_or(""), value]
+        .iter()
+        .map(|f| format!("{}:{f}", f.chars().count()))
+        .collect()
+}
+
+/// How long the sibling check may take in all (`siblings_now`): every message waits at most the time
+/// left, and a check past it refuses, so a busy app cannot hold the serialised act chain (gate 2 on #930).
+const SIBLING_CHECK_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How many siblings on each side of the element `sibling_signature` holds: the row's name sits next
+/// to its button, and a parent with hundreds of children (a Safari page) costs a few reads, not
+/// hundreds, and a change far away (a clock) does not refuse the act. src/tools/mac/ax-provider.ts
+/// uses the same number (`SIBLINGS_EACH_SIDE`).
+pub(crate) const SIBLINGS_EACH_SIDE: usize = 3;
+
+/// `resolve`, held to a budget: each step waits at most the time left, and the walk stops (`None`)
+/// once `late()` says it is spent (codex on #930: ten slow ancestors went past the budget).
+fn resolve_within(
+    app: &AXUIElement,
+    path: &str,
+    timeout_secs: f32,
+    left: &dyn Fn() -> f32,
+    late: &dyn Fn() -> bool,
+) -> Option<CFRetained<AXUIElement>> {
+    let mut parts = path.split('.');
+    unsafe { app.set_messaging_timeout(timeout_secs.min(left())) };
+    let mut cur = match parts.next()? {
+        "a" => {
+            let i: usize = parts.next()?.parse().ok()?;
+            children(app, timeout_secs.min(left())).into_iter().nth(i)?
+        }
+        "f" => attr_element(app, "AXFocusedWindow", timeout_secs.min(left()))?,
+        "m" => attr_element(app, "AXMainWindow", timeout_secs.min(left()))?,
+        _ => return None,
+    };
+    for p in parts {
+        if late() {
+            return None;
+        }
+        let i: usize = p.parse().ok()?;
+        unsafe { cur.set_messaging_timeout(timeout_secs.min(left())) };
+        cur = children(&cur, timeout_secs.min(left())).into_iter().nth(i)?;
+    }
+    if late() {
+        return None;
+    }
+    Some(cur)
+}
+
+/// The siblings of `element` around index `at` (`SIBLINGS_EACH_SIDE` each way, itself among them), as
+/// `sibling_entry` writes them, in order, read now from the parent at `parent_path` — the parent the
+/// tree read walked into, not `AXParent`, which an app may point elsewhere (gate 2 on #930). `Err`
+/// when the parent or its children cannot be read, the child at `at` is not `element`, or the check
+/// runs past `SIBLING_CHECK_BUDGET` (every message is held to the time left). An attribute that
+/// fails is written empty, as the tree read writes it (it marks the read incomplete and leaves the
+/// field out): the two must agree, or an act the read offered would be refused (gate 2 on #930).
+/// The caller restores `element`'s own timeout.
+fn siblings_now(app: &AXUIElement, parent_path: &str, at: usize, element: &AXUIElement, timeout_secs: f32) -> Result<String, ()> {
+    let t0 = std::time::Instant::now();
+    let left = || SIBLING_CHECK_BUDGET.saturating_sub(t0.elapsed()).as_secs_f32().max(0.05);
+    let late = || t0.elapsed() >= SIBLING_CHECK_BUDGET;
+    let parent = resolve_within(app, parent_path, timeout_secs, &left, &late).ok_or(())?;
+    unsafe { parent.set_messaging_timeout(timeout_secs.min(left())) };
+    let kids = children_read(&parent, timeout_secs.min(left())).ok_or(())?;
+    if late() || at >= kids.len() || !same(&kids[at], element) {
+        return Err(());
+    }
+    let from = at.saturating_sub(SIBLINGS_EACH_SIDE);
+    let to = (at + SIBLINGS_EACH_SIDE + 1).min(kids.len());
+    let mut parts = String::new();
+    for k in &kids[from..to] {
+        let read = |name: &'static str| {
+            unsafe { k.set_messaging_timeout(timeout_secs.min(left())) };
+            attr_string_strict(k, name).ok().flatten().filter(|s| !s.is_empty())
+        };
+        let role = read("AXRole").unwrap_or_default();
+        let title = read("AXTitle");
+        let description = read("AXDescription");
+        let value = if role == "AXStaticText" {
+            unsafe { k.set_messaging_timeout(timeout_secs.min(left())) };
+            value_text_marked(k).map(|(s, _)| s)
+        } else {
+            None
+        };
+        if late() {
+            return Err(());
+        }
+        parts.push_str(&sibling_entry(&role, title.as_deref(), description.as_deref(), value.as_deref()));
+    }
+    Ok(parts)
+}
+
+#[cfg(test)]
+mod sibling_entry_tests {
+    use super::sibling_entry;
+
+    /// The same literal as tests/unit/an-alike-element-at-the-same-path-is-not-the-leased-one.test.ts:
+    /// the two sides must agree character for character (gate 2 on #930).
+    #[test]
+    fn writes_what_the_ts_side_writes() {
+        let span = [
+            sibling_entry("AXStaticText", None, None, Some("R1 りんご")),
+            sibling_entry("AXButton", Some("Delete"), None, Some("1")),
+        ]
+        .concat();
+        assert_eq!(span, "12:AXStaticText0:0:6:R1 りんご8:AXButton6:Delete0:0:");
+    }
 }
 
 /// The path of the root an element path starts from: `a.<i>`, `f` or `m`.
@@ -843,6 +1285,23 @@ fn modal_blocker(app: &AXUIElement, root: &AXUIElement, id: &str, timeout: f32) 
     if root_id.is_empty() {
         return None;
     }
+    // A menu bar item acts on the app's key window, but has no sheet under its own root: look at
+    // the focused and main windows instead, so a menu command is refused while their sheet is open
+    // as their own controls are (gate 2 on #904, internal #258).
+    if attr_string(root, "AXRole").as_deref() == Some("AXMenuBar") {
+        for name in ["AXFocusedWindow", "AXMainWindow"] {
+            let Some(w) = attr_element(app, name, timeout) else { continue };
+            if attr_string(&w, "AXRole").as_deref() == Some("AXSheet") {
+                return Some(format!("sheet:{}", attr_string(&w, "AXTitle").unwrap_or_default()));
+            }
+            if let Some(sheet) = children(&w, timeout)
+                .into_iter()
+                .find(|c| attr_string(c, "AXRole").as_deref() == Some("AXSheet"))
+            {
+                return Some(format!("sheet:{}", attr_string(&sheet, "AXTitle").unwrap_or_default()));
+            }
+        }
+    }
     for (i, child) in children(root, timeout).iter().enumerate() {
         if attr_string(child, "AXRole").as_deref() != Some("AXSheet") {
             continue;
@@ -882,11 +1341,164 @@ pub(crate) fn perform(t: &MacAxTarget, action: &str) -> MacActResult {
     if !action_names(&e).iter().any(|a| a == action) {
         return refused("action_not_advertised");
     }
+    if let Some(expected) = t.expected_item_name.as_deref() {
+        let timeout = t.timeout_secs.map(|s| s as f32).unwrap_or(DEFAULT_TIMEOUT_SECS);
+        if item_name(&e, timeout).as_deref() != Some(expected) || !only_item_named(&e, expected, timeout) {
+            return refused("element_changed");
+        }
+    }
     let err = unsafe { e.perform_action(&CFString::from_str(action)) };
     if err != AXError::Success {
-        return refused(&ax_error_name(err));
+        return MacActResult { performed: Some(true), ..refused(&ax_error_name(err)) };
     }
-    MacActResult { ok: true, value_after: value_text(&e), ..Default::default() }
+    // An open may take the element with it, and the app is busy opening: no read-back (gate 2 on #927).
+    let value_after = if action == "AXOpen" { None } else { value_text(&e) };
+    MacActResult { ok: true, performed: Some(true), value_after, ..Default::default() }
+}
+
+/// internal #259 — whether the cell is the only **openable** cell in its list (cell > row > outline,
+/// over the outline's `AXRows`) that this name names. Read at the act, not trusted from the
+/// discover: that read may have missed a twin (a part unread), and the name check alone could not
+/// tell two entries named alike apart (gate 2 on #927). Counted by the rule the discover offers by
+/// (`nameOpenableCells`: AXOpen and not AXPress), so a section heading that shows the same text is
+/// not a twin. Fails closed: a list or row that cannot be read, or a walk past `OPEN_CHECK_BUDGET`
+/// (an app too busy to answer), is not "only one".
+fn only_item_named(cell: &AXUIElement, name: &str, timeout_secs: f32) -> bool {
+    // Every message is held to the time left and the budget is checked after each, as `relocate`
+    // does (codex on #927): a busy app cannot hold the serialised act chain past the budget.
+    let t0 = std::time::Instant::now();
+    let left = || OPEN_CHECK_BUDGET.saturating_sub(t0.elapsed()).as_secs_f32().max(0.05);
+    let late = || t0.elapsed() >= OPEN_CHECK_BUDGET;
+    let held = |e: &AXUIElement| {
+        unsafe { e.set_messaging_timeout(timeout_secs.min(left())) };
+    };
+    held(cell);
+    let Some(row) = attr_element(cell, "AXParent", timeout_secs.min(left())) else { return false };
+    if late() {
+        return false;
+    }
+    held(&row);
+    let Some(list) = attr_element(&row, "AXParent", timeout_secs.min(left())) else { return false };
+    if late() {
+        return false;
+    }
+    held(&list);
+    let Ok(Some(rows)) = attr_opt(&list, "AXRows") else { return false };
+    if late() {
+        return false;
+    }
+    let mut count = 0;
+    for r in children_of(rows, timeout_secs.min(left())) {
+        if late() {
+            return false;
+        }
+        held(&r);
+        let Some(cells) = children_read(&r, timeout_secs.min(left())) else { return false };
+        for c in &cells {
+            if late() {
+                return false;
+            }
+            // A cell whose identity cannot be read may be the twin: refuse rather than skip it
+            // (codex on #927). An attribute the cell does not give is an answer, not a failure.
+            held(c);
+            let Ok(role) = attr_string_strict(c, "AXRole") else { return false };
+            if late() {
+                return false;
+            }
+            if role.as_deref() != Some("AXCell") {
+                continue;
+            }
+            held(c);
+            let Ok(actions) = action_names_strict(c) else { return false };
+            if late() {
+                return false;
+            }
+            if !actions.iter().any(|a| a == "AXOpen") || actions.iter().any(|a| a == "AXPress") {
+                continue;
+            }
+            match item_name_strict(c, &|| timeout_secs.min(left()), &held, &late) {
+                Err(()) => return false,
+                Ok(Some(n)) if n == name => count += 1,
+                Ok(_) => {}
+            }
+        }
+    }
+    !late() && count == 1
+}
+
+/// `action_names`, failing when the read failed rather than answering "none".
+fn action_names_strict(e: &AXUIElement) -> Result<Vec<String>, AXError> {
+    let mut out: *const CFArray = std::ptr::null();
+    let err = unsafe { e.copy_action_names(NonNull::from(&mut out)) };
+    match err {
+        AXError::Success => {}
+        AXError::NoValue | AXError::AttributeUnsupported | AXError::ActionUnsupported => return Ok(Vec::new()),
+        other => return Err(other),
+    }
+    let Some(p) = NonNull::new(out as *mut CFArray<CFString>) else { return Ok(Vec::new()) };
+    let arr: CFRetained<CFArray<CFString>> = unsafe { CFRetained::from_raw(p) };
+    Ok(arr.iter().map(|s| s.to_string()).collect())
+}
+
+/// `item_name`, failing when a read it rests on failed (the children, a child's role, the first
+/// static text's value) rather than answering "no name": for the twin count, where an unread cell
+/// must not pass for one that names nothing.
+fn item_name_strict(
+    cell: &AXUIElement,
+    left_secs: &dyn Fn() -> f32,
+    held: &dyn Fn(&AXUIElement),
+    late: &dyn Fn() -> bool,
+) -> Result<Option<String>, ()> {
+    // Every request held to the time left and the budget checked after each, as the caller does.
+    held(cell);
+    let kids = children_read(cell, left_secs()).ok_or(())?;
+    if late() {
+        return Err(());
+    }
+    for c in kids {
+        held(&c);
+        let role = attr_string_strict(&c, "AXRole").map_err(|_| ())?;
+        if late() {
+            return Err(());
+        }
+        if role.as_deref() != Some("AXStaticText") {
+            continue;
+        }
+        held(&c);
+        // The value read once: a second read that failed would pass for "no name".
+        let value = attr_opt(&c, "AXValue").map_err(|_| ())?;
+        if late() {
+            return Err(());
+        }
+        let Some(v) = value else { return Ok(None) };
+        return Ok(value_text_of(&v).and_then(|(text, cut)| (!text.is_empty() && !cut).then_some(text)));
+    }
+    Ok(None)
+}
+
+/// How long the act may spend counting a name over its list before it refuses (`only_item_named`).
+const OPEN_CHECK_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// internal #259 — a list item's name: its **first** child static text, when that one's value is
+/// neither empty nor cut; otherwise none — never the next text, which the read that offered the
+/// entry did not take. The same rule as `nameOpenableCells` (src/tools/mac/ax-provider.ts): change
+/// both together.
+fn item_name(cell: &AXUIElement, timeout_secs: f32) -> Option<String> {
+    let first = children(cell, timeout_secs)
+        .into_iter()
+        .find(|c| attr_string(c, "AXRole").as_deref() == Some("AXStaticText"))?;
+    let (text, cut) = value_text_marked(&first)?;
+    (!text.is_empty() && !cut).then_some(text)
+}
+
+/// Refuse a write to a field that stands for a file, or whose `AXFilename` could not be read:
+/// the write would change only what the window shows (internal #256).
+fn refuse_file_name_write(e: &AXUIElement) -> Option<MacActResult> {
+    match names_a_file(e) {
+        Ok(false) => None,
+        Ok(true) => Some(refused("names_file")),
+        Err(err) => Some(refused(&ax_error_name(err))),
+    }
 }
 
 pub(crate) fn set_value(t: &MacAxTarget, value: &str) -> MacActResult {
@@ -897,12 +1509,82 @@ pub(crate) fn set_value(t: &MacAxTarget, value: &str) -> MacActResult {
     if !is_settable(&e, "AXValue") {
         return refused("value_not_settable");
     }
-    let v = CFString::from_str(value);
-    let err = unsafe { e.set_attribute_value(&cfstr("AXValue"), &v) };
-    if err != AXError::Success {
-        return refused(&ax_error_name(err));
+    if let Some(r) = refuse_file_name_write(&e) {
+        return r;
     }
-    MacActResult { ok: true, value_after: value_text(&e), ..Default::default() }
+    let v = CFString::from_str(value);
+    let write = || unsafe { e.set_attribute_value(&cfstr("AXValue"), &v) };
+    let before = value_text_marked(&e);
+    let err = write();
+    if err != AXError::Success {
+        // The write was sent: the app may hold the text even though it answered an error (internal #366).
+        return MacActResult { performed: Some(true), ..refused(&ax_error_name(err)) };
+    }
+    let after = value_text_marked(&e);
+    let ignored = write_was_ignored(before.as_ref(), after.as_ref(), value);
+    if ignored && press_to_focus(&e, &t.expected_role) {
+        // The press happened: from here a failed write is "not applied", never "nothing was done" —
+        // and it must not pass for a success when the read-back is gone too (codex on #913).
+        if write() != AXError::Success {
+            // The press and both writes were sent (internal #366); the reason keeps its own sentence.
+            return MacActResult { performed: Some(true), ..refused("not_applied_after_press") };
+        }
+        return MacActResult { ok: true, value_after: value_text(&e), ..Default::default() };
+    }
+    MacActResult { ok: true, value_after: after.map(|(s, _)| s), ..Default::default() }
+}
+
+/// Whether a write left the field exactly as it was: both reads came back whole and equal, and the
+/// text written was not that value already. A field that took the text and reformatted it (1.50 shown
+/// as 1.5), or one whose value could not be read, is not "ignored" (gate 2 on #913).
+fn write_was_ignored(before: Option<&(String, bool)>, after: Option<&(String, bool)>, value: &str) -> bool {
+    match (before, after) {
+        (Some((b, false)), Some((a, false))) => a == b && a.as_str() != value,
+        _ => false,
+    }
+}
+
+/// The text-field roles a press may focus. Not a combo box: its press can open a list.
+fn presses_to_focus(role: &str) -> bool {
+    matches!(role, "AXTextField" | "AXTextArea" | "AXSearchField")
+}
+
+/// A web page's text field takes a write only while it has the focus: Safari answered success to
+/// AXValue on an unfocused `<input>` and kept it unchanged (internal #261; measured 2026-11-09 on
+/// macOS 27.2, Safari in the background). Setting AXFocused would focus it but also brings Safari
+/// to the front, which the act must not do; AXPress focuses it and leaves the foreground where it
+/// was. So when a write was ignored, a text field inside web content (an AXWebArea above it) that
+/// has no focus and advertises AXPress is pressed, once, and written again. Native fields are not
+/// pressed: their press may run an action, and the cause was only measured in WebKit. `true` when
+/// it pressed.
+fn press_to_focus(e: &AXUIElement, role: &str) -> bool {
+    if !presses_to_focus(role) {
+        return false;
+    }
+    if attr_bool(e, "AXFocused") != Some(false) || !action_names(e).iter().any(|a| a == "AXPress") {
+        return false;
+    }
+    if !inside_web_area(e) {
+        return false;
+    }
+    let err = unsafe { e.perform_action(&cfstr("AXPress")) };
+    err == AXError::Success
+}
+
+/// Whether an AXWebArea is among the element's ancestors (a few levels up is enough for a form
+/// field; the walk stops at the window).
+fn inside_web_area(e: &AXUIElement) -> bool {
+    let mut cur = attr_element(e, "AXParent", DEFAULT_TIMEOUT_SECS);
+    for _ in 0..32 {
+        let Some(p) = cur else { return false };
+        match attr_string(&p, "AXRole").as_deref() {
+            Some("AXWebArea") => return true,
+            Some("AXWindow") | Some("AXApplication") | None => return false,
+            _ => {}
+        }
+        cur = attr_element(&p, "AXParent", DEFAULT_TIMEOUT_SECS);
+    }
+    false
 }
 
 /// Insert text through the selection, no keyboard: move the caret to `at`
@@ -917,6 +1599,9 @@ pub(crate) fn insert_text(t: &MacAxTarget, text: &str, at: Option<i64>) -> MacAc
     // selection as it was.
     if !is_settable(&e, "AXSelectedText") {
         return refused("selection_not_settable");
+    }
+    if let Some(r) = refuse_file_name_write(&e) {
+        return r;
     }
     if let Some(at) = at {
         if !is_settable(&e, "AXSelectedTextRange") {
@@ -944,13 +1629,38 @@ pub(crate) fn insert_text(t: &MacAxTarget, text: &str, at: Option<i64>) -> MacAc
     }
     let err = unsafe { e.set_attribute_value(&cfstr("AXSelectedText"), &CFString::from_str(text)) };
     if err != AXError::Success {
-        return refused(&ax_error_name(err));
+        // The insertion was sent (internal #366).
+        return MacActResult { performed: Some(true), ..refused(&ax_error_name(err)) };
     }
     MacActResult { ok: true, value_after: value_text(&e), ..Default::default() }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_write_is_ignored_only_when_the_whole_value_stayed_and_differs_from_the_text() {
+        let e = |s: &str| (s.to_string(), false);
+        // Safari, unfocused: empty before and after.
+        assert!(write_was_ignored(Some(&e("")), Some(&e("")), "yamada"));
+        // Took it, reformatted: changed, so not ignored.
+        assert!(!write_was_ignored(Some(&e("")), Some(&e("1.5")), "1.50"));
+        // Already that value: nothing to fix.
+        assert!(!write_was_ignored(Some(&e("abc")), Some(&e("abc")), "abc"));
+        // A value that could not be read, or was cut: not known to be unchanged.
+        assert!(!write_was_ignored(None, Some(&e("")), "x"));
+        assert!(!write_was_ignored(Some(&e("")), None, "x"));
+        assert!(!write_was_ignored(Some(&("a".into(), true)), Some(&("a".into(), true)), "x"));
+    }
+
+    #[test]
+    fn only_text_fields_are_pressed_to_focus() {
+        assert!(presses_to_focus("AXTextField"));
+        assert!(presses_to_focus("AXTextArea"));
+        assert!(presses_to_focus("AXSearchField"));
+        assert!(!presses_to_focus("AXComboBox"));
+        assert!(!presses_to_focus("AXButton"));
+    }
+
     use super::*;
 
     fn rect(x: f64) -> MacRect {

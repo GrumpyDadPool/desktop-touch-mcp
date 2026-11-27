@@ -1,16 +1,625 @@
 # Changelog
 
-## [Unreleased]
+## [2.4.3] - 2026-11-14 — The first start of a new version installs with PowerShell 7's module path set
+
+One fix: on Windows, a first install or an upgrade stopped with nothing unpacked when PowerShell 7's `PSModulePath`
+was in the environment or saved for the user. The ways it showed are below.
 
 ### Fixed — Windows
+- **The first run of a new version installs when PowerShell 7's module path is in the environment.** The launcher
+  unpacks the release zip with Windows PowerShell 5.1, which loaded PowerShell 7's archive module instead of its own
+  and could not use it. The install stopped with nothing unpacked, and the server did not start. It looked like this:
+  - the launcher's lines (stderr) ended with
+    `Extracting desktop-touch-mcp-windows.zip under <DESKTOP_TOUCH_MCP_HOME> left 0 of 6690 files.` (the count depends
+    on the version), then `The extractor reported:` and
+    `Cannot find an overload for "ExtractToDirectory" and the argument count: "3".`, at a line of
+    `…\Modules\Microsoft.PowerShell.Archive\Microsoft.PowerShell.Archive.psm1` under PowerShell 7's install folder
+    (`MethodCountCouldNotFindBest`), and it exited 1;
+  - an MCP client saw the server close before it answered, with no tools (`MCP error -32000: Connection closed`).
+
+  It happened with PowerShell 7.7 installed, in either of two ways, both measured:
+  - the client was started from a PowerShell 7 prompt, so it inherited PowerShell 7's `PSModulePath`;
+  - a `PSModulePath` naming PowerShell 7's module folder was saved for the user (`HKCU\Environment`), even with no
+    such variable in the client's own environment.
+
+  Only the first start of a new version (a first install, or an upgrade) unpacks a zip; a version already installed
+  kept starting. The launcher now loads the archive module that ships with the
+  PowerShell running it, and runs Windows PowerShell without the inherited variable. On 2.4.2 or earlier, when the
+  variable came from a PowerShell 7 prompt, starting the client from Windows PowerShell or `cmd` avoids it.
+
+## [2.4.2] - 2026-11-14 — Scrolls and clicks in Chrome and Edge land on the page, and more replies say when nothing happened
+
+`scroll` on Chrome and Edge moves the page rather than DevTools, a side panel, a PDF's thumbnails or another window,
+and takes CDP in more cases when its port is open. Some calls that answered `ok: true` now refuse, with nothing done:
+`notification_show` with an empty body, `keyboard` into a window its own dialog has disabled, `scroll(action:'smart')`
+on the image road for a window on another virtual desktop or disabled by its dialog, and `browser_click` when its
+point would land on DevTools or another pane.
+
+### Added — Windows
+- **`focus_window` takes `hwnd`**, from `desktop_discover`'s `windows[].hwnd` or a refusal's suggestion: exactly
+  that window. A title can name another window showing the same one, and one with no title could not be named at
+  all. `title` works as before (internal #401).
+- **`server_status` says which version answered (`version`).** Telling the build apart took `--help` or another
+  tool (internal #377).
+
+### Fixed — Windows
+- **`scroll` on a Chrome or Edge page reached through CDP answers by what the browser actually scrolled.** It used
+  to read only the page's own position, so a page that scrolls a pane inside it (Gmail, Slack, Notion) answered
+  `ScrollNotDelivered` while the pane moved, and a page already at its end answered the same. Now the wheel counts as
+  delivered when something the browser hit under the point moved the way the wheel turns, or when all of it is
+  already at its end. When the page cancels the wheel itself, or nothing that scrolls can be seen where it landed
+  (another site's frame, a closed component), the answer is `unverifiable` with the road on, not a failure. When the
+  wheel could not be sent at all, the reply says nothing was sent (internal #403).
+- **`scroll` on a Chrome or Edge page whose title has `&`, `<`, `>`, `"` or `'` goes through CDP when its port is
+  open.** The browser's tab list gives those titles HTML-escaped (`&amp;`), so the page was not matched to its window
+  and the wheel went the window road. Tab titles are now read as the page has them, which also fixes how they read
+  in `browser_*` replies and in finding the tab's window (internal #406).
+- **`scroll` on a Chrome or Edge window with a side panel open goes through CDP when the browser's CDP port is
+  open.** With the bookmarks, reading list or an extension's panel beside the page, the window's tab was not looked
+  for, and the wheel went the window road. The page is now told from the panel by the area the browser draws its tabs
+  in, and its tab is found as for any window. A point over the panel is said to be off the page. A split view (two
+  pages side by side), and an older Chrome that has no such area, take the window road as before (internal #410).
+- **`scroll` on a Chrome or Edge window with DevTools docked, reached without CDP, no longer scrolls DevTools.**
+  UIA's search for something to scroll reached DevTools' Elements tree before the page and scrolled it, answering
+  `delivered` while the page stayed still. That search now passes over DevTools, unless the window is DevTools
+  itself; when the page has nothing UIA can scroll, the wheel is posted to the page as for any other window
+  (internal #407).
+- **`scroll` on a Chrome or Edge page reached without CDP moves the page, not a PDF's thumbnails or the New Tab
+  page's customize button.** UIA's search for something to scroll took those first and answered `delivered` while
+  the page stayed still. When the page's place on screen is known, UIA now moves only the page's own document under
+  the point the wheel would be posted to (for a PDF, its body). When nothing there can be moved that way, the wheel
+  is posted to the page (internal #409).
+- **`scroll` on a Chrome or Edge page reached without CDP moves the page with a side panel open beside it.** With
+  the bookmarks, reading list or an extension's panel open, the page's place could not be told from the panel's,
+  so UIA could take the panel and answer `delivered`, and in a narrow window the wheel went to the window's centre on
+  the panel. The page is now told by the area the browser draws its tabs in, the page is scrolled as above, and `x`/`y`
+  on the page are used. In browsers whose accessibility tree has no such area (older Chrome), and with two pages
+  side by side or a crashed tab, nothing changes (internal #409).
+- **`scroll` with `x`/`y` on a Chrome or Edge window reached without CDP also scrolls what is at that point.** The
+  wheel posted to the window carried the page's centre (or another visible point), and UIA, tried first, moved only
+  the document. With two panes side by side, the one at the centre scrolled; with a box pointed at, the document
+  scrolled. Now a point on the visible page is where the wheel goes, and UIA is not tried for it. A point off the
+  page, or covered there by another window, keeps the old point, and the reply says so (internal #404).
+- **`scroll` with `x`/`y` on a Chrome or Edge page reached through CDP scrolls what is at that point.** The point
+  was dropped on that road and the wheel always went to the middle of the page, so with two panes side by side (a
+  mail list and a reading pane, a sidebar) the one at the middle scrolled instead of the one pointed at. A point off
+  the page (the tab strip, a DevTools pane) still scrolls the middle, and the reply says so (internal #403).
+- **`browser_click` asks who is on top of its point again right before the press**, not only before the cursor
+  moves. With DevTools undocked over the browser window, the first check found the browser window in front, the click
+  went into DevTools and the reply said `ok`. A window on top at the press is refused by the same rule as before; for
+  an undocked DevTools window the refusal says to dock, close or move it (internal #399).
+- **The `focus_window` call that `browser_click`'s and `scroll`'s refusals suggest now works.** They named the window
+  by `hwnd`, which `focus_window` did not take, so following them failed. `browser_click` on a minimized window says
+  where to read its `hwnd` (`desktop_discover`'s `windows[]`) instead of only "focus_window by its title"
+  (internal #401).
+- **`scroll` with `hwnd` on a Chrome or Edge window behind another scrolls that window, or says it cannot, instead of
+  scrolling the one in front.** Chromium sends a posted wheel to the window under its point, and the point was the
+  window's centre, so with the centre covered the front window scrolled and the reply said `ok`. The point is now
+  where the target's own page shows; when its page shows nowhere (covered, minimized, on another desktop) nothing
+  is sent and the reply says so, with `focus_window` and `browser_eval` as the roads on.
+  A window with no page drawn yet, with nothing in front of it, is still scrolled as before (internal #396).
+- **`browser_click` hits the element with DevTools or a side bar open.** The click point was computed from the page's
+  own `window.screenX` and the frame width, split evenly left and right, so with DevTools docked it landed half the
+  panel off (+278 px docked right, into DevTools), and with Edge's vertical tabs 122 px off, answering `ok: true`.
+  The point now comes from the window the page is drawn in, measured exact in every layout tried (DevTools docked
+  right, left or bottom, maximized, zoomed, Edge's vertical tabs). `desktop_act` on a browser element and
+  `browser_locate`'s `clickAt` use the same point; `browser_locate` says when it could only estimate it.
+  `browser_click` refuses, saying what to do next, when its point would land on DevTools or another pane of the
+  browser window, when the window is minimized or on another desktop after it was brought forward, or when the page
+  cannot be told from another pane. When that window cannot be read at all, the point is computed as before (internal #306,
+  ADR-040).
+- **With DevTools open, a browser call without `tabId` works on the page, not on DevTools.** DevTools' own front end
+  is listed as a page and was taken as the default tab, so `browser_click` with a selector answered "Element not
+  found". It is now skipped, as the sign-in and sync dialogs are, and the next most recently used page is taken.
+  `browser_open`'s tab listings mark it `devtools: true` and do not report it as the active tab, and a scroll
+  aimed at an undocked DevTools window goes to that window, not through CDP to the page. This applies wherever CDP
+  is used, macOS included (internal #398).
+- **A wheel sent to one browser window no longer scrolls another window's page.** `scroll` on a Chrome or Edge
+  window went through CDP to the most recently used page of the browser on the CDP port, whichever window it was:
+  with Edge on the port, a Chrome window's scroll moved Edge's page, and a scroll for a window behind another moved
+  the one in front, answering `delivered_via_cdp`. It now goes through CDP only to the tab that window itself shows.
+  A covered or minimized window is refused as above, with nothing sent; a window of another browser, or one whose
+  tab cannot be named (its title names no tab, two maximized windows showing the same title), gets the wheel by
+  the window. UI Automation is no longer tried on a covered or minimized Chrome or Edge window either: its hidden
+  page keeps the scroll position it had when last shown, so UI Automation moved it to an unrelated place while
+  the reply said nothing had moved (internal #319, #396).
+- **`desktop_discover` lists a text box named only by the label beside it.** A WPF `TextBox` labelled through
+  `Label.Target` has an empty UI Automation name and no `LabeledBy`, so discover left it out. Such a text box is now
+  listed under the text laid out directly left of it on its row, or directly above it at its left edge, with
+  `labelInferred: true`. That needs an AutomationId no other element in the window carries, since the box is
+  addressed by it; boxes without one are left out as before. Such a box is offered to type into and read, not to
+  click, and a write that finds its AutomationId more than once (an offscreen row of the same template) goes to the
+  one at the discovered position or is refused. The label is for reading and `query` (internal #293).
+- **`screenshot(detail:'text')` reads Git Bash.** mintty exposes no text to UI Automation, so the call returned only
+  the window's scroll buttons and no text. Its text is now read with OCR and returned as `textContent`, with
+  `hints.textSource: "ocr"`. When OCR cannot run, or with `ocrFallback:'never'`, the window's controls are listed as
+  before (internal #363).
+- **`screenshot` reads the window `hwnd` names.** `detail:'text'` found its window by title, so given the handle
+  of one of two same-titled windows it read the other, and an untitled window answered the window list. A console
+  with no title (conhost started directly) is one such window. Given a handle (or `@active`), `detail:'text'`, `'ocr'`,
+  `'som'` and `'image'` now read that window, untitled included. A handle that names no window it can place answers
+  `WindowNotFound` rather than a same-titled window. Before, `detail:'image'` with an untitled window's handle captured
+  the whole screen, and `'som'` refused it (internal #362, #393).
+- **OCR says which language read the text.** Windows reads with an installed OCR pack only. When the language asked
+  for has none (`'en'` on a Japanese machine without the English pack), it reads with another one, and `scroll read`
+  still answered `language: "en"`. It now names the language that read and keeps the one asked for in
+  `requestedLanguage`. `scroll read`, `screenshot` OCR (`detail:'ocr'`, `'som'` and the text fallback) and `terminal
+  read`/`run` over OCR add an `ocr_language_fallback` warning that says how the user adds the pack. `win-ocr.exe`'s
+  own "pack not installed" error was not valid JSON and now is (internal #357).
+- **`terminal run` that times out says the command may still be running.** It answers `ok: true` (the output was read,
+  and a failure would invite sending the command again), with nothing saying what the timeout meant. `warnings` now
+  says to read the terminal before sending anything else (internal #377).
+- **`notification_show` refuses an empty body instead of answering `ok: true` for a balloon that never appears.** Windows
+  does not show a balloon with no text, and the call still reported success. A body that is empty or only spaces is
+  now `InvalidArgs` (internal #377).
+- **`browser_*` tools say `BrowserNotConnected` when the browser cannot be reached.** With the browser closed, they
+  answered `ToolError` with no `suggest`. They now answer `BrowserNotConnected`, with the advice to call
+  `browser_open` (internal #377).
+- **`terminal run` with `until: {mode: 'exit'}` no longer ends `output` with the next prompt.** The shell's prompt after
+  the command, padded to the width in Windows Terminal, came back as the last line of `output`, and as all of it for a
+  command that printed nothing. `output` now ends with the command's last line; what is printed after the run ends is
+  not in it (internal #377).
+- **A refused `mouse_drag` no longer offers a `fixId` that clicks.** When the guard refused a drag, the reply said to
+  approve with `mouse_click({fixId})`, and that clicked the point the guard had refused instead of dragging.
+  `browser_navigate` and `browser_eval` were likewise told to approve with `browser_click`, and `set_element_value` with
+  `click_element`. A `fixId` is now offered only by the calls that accept one (`mouse_click`, `keyboard` type and
+  sequence, `click_element`, `browser_click`), and is taken only by the call it was offered to: a `keyboard` reply names
+  its action (internal #378).
+- **`keyboard` refuses a window that its own dialog has disabled, instead of answering `ok: true`.** With Notepad's
+  Save As open, `keyboard` type, press and sequence named at Notepad brought it in front of the dialog, reported
+  success, and typed nothing (with `forceFocus` and `use_clipboard` too). `method: 'background'` and
+  `foreground_flash` typed into the dialog's file-name field instead. They now answer `WindowBlockedByDialog` before
+  anything is focused or sent; `context.dialogHwnd` names the dialog to type into instead. A disabled window whose
+  dialog is not showing (minimized with it) is refused too. Unchanged: an `hwnd` naming the window still goes to its
+  dialog and says so (`parent_disabled_prefer_popup`), as for `click_element`; a console window is not refused, since
+  a console disabled by its Properties dialog still takes the keys into its input line (internal #380).
+- **The `keyboard` and `click_element` descriptions no longer say the auto-guard checks for a modal.** It checks only
+  that the window is still the same one. `keyboard` refuses a window its dialog has disabled where the keys are
+  delivered (above); `click_element` does not look for a modal dialog, and its description now says that an `hwnd`
+  whose window is disabled by its dialog acts on the dialog (internal #383).
+- **`terminal send` with `focusFirst: false` no longer pastes into whatever app is in front.** With a Notepad in front,
+  a send naming a console answered `ok: true`, named the console in `hints.target`, and put the text into the Notepad.
+  `focusFirst: false` still sends to the window already in front, but only when that window is the terminal; otherwise
+  — another app, the terminal's own dialog, or no window at all (a locked session) — it answers `TerminalNotInFront`
+  with `context.inFront`, and nothing is sent (internal #387).
+- **`scroll` capture and read no longer bring a window in front of its own dialog.** With Notepad's Save As open,
+  capture and read brought the disabled Notepad forward, the dialog lost its focus, and capture answered `ok: true`
+  with one frame. Capture now answers `WindowBlockedByDialog`; read does not bring the window forward or send a page
+  key (it would reach the dialog), returns what the window shows, and says why it stopped (internal #381).
+- **`scroll(action:'smart')` on the image road refuses a window on another virtual desktop, or one its dialog has
+  disabled.** On another desktop it answered `ok: true, scrolled: true` while the window stayed where it was and the
+  window in front kept the foreground; it now answers `WindowOnOtherDesktop`. A window its dialog has disabled is not
+  brought in front of the dialog any more (`WindowBlockedByDialog`), as for capture above (internal #382, #381).
+- **`key_locker` `fill_once` works again after the locker helper is killed.** Every later call answered
+  `fill_aborted` `locker disposed` with `cleanupFailed: true` until the server restarted. A helper that stopped is now
+  replaced on the next call (after one that stops again within 30 seconds, calls are refused until 30 seconds have
+  passed), a helper whose
+  connection dropped while it still ran is ended, and a secret that went with a stopped helper is not reported as left
+  behind (internal #329).
+- **`fill_once`'s hints say what happened.** A capture dialog open longer than the server waits, and a helper that
+  stopped during the call (read the terminal first: it may have stopped while typing), no longer get "the pane
+  changed or could not be verified" (internal #330). Any other error, which may have come while typing, is no longer
+  told that nothing was typed. A protocol mismatch's advice now says to reinstall first, as its
+  message does (internal #343).
+
+### Fixed — macOS (preview)
+- **`desktop_act` no longer says "nothing was done" when a press or a write failed after it was sent.** A button that
+  closes its own window (Delete, Send) is gone before the app answers, and the act answered "the element is no longer
+  there. Nothing was done", inviting a second press. An error after the press or write was sent now says it may have
+  happened and to discover before acting again; refusals before anything was sent are unchanged (internal #366).
+
+## [2.4.1] - 2026-11-11 — Pastes into Windows Terminal are checked, and more replies say when nothing happened
+
+Some calls that answered `ok: true` now refuse, with nothing typed: `terminal` `send` / `run` and `keyboard` `type`
+into a Windows Terminal tab that is split, is not a terminal, changed on the way, or is the one the client runs in
+(`WindowsTerminalTargetUnsafe`). The release zips now install their dependencies from a committed lock.
+
+### Added — Windows
+- **`desktop_discover` marks list, tree and grid items as `listitem`, and `desktop_act` can select them.** Such an
+  item read through UI Automation used to come back as role `unknown` with primaryAction `read`, and
+  `action:"select"` was refused on every target. An item that exposes SelectionItem now offers `select`
+  (its primaryAction), `click`, and `invoke` when it can be opened. `select` takes the same road as the item's
+  click, and `auto` on such an item selects or clicks it, never invokes it; `invoke` still opens or runs it.
+  `select` on any other target is refused as before (internal #233).
+- **`key_locker` `fill_once` can keep a password for one pane, so you type it only once.** Pass a `tag`
+  (for example `tag:'jump'` for a jump host you re-enter). The first time, you type the password as before; it is
+  typed into the prompt and then kept in the locker's memory for that `launch_console` pane until the pane
+  closes. Each later `fill_once` with the same tag shows a Fill / Cancel window with the tag, the pane and the
+  assistant's reason, and nothing is typed until you press Fill. Tick "Don't ask again" in that window and later
+  fills of that tag in that pane, at a prompt with the same text, go in without it (the reply says
+  `tagAlways:true`, and `list` names these tags in `paneTagsNoConfirm`), until the pane closes or the tag is
+  forgotten or retyped. Other tags, and a prompt with other text (sudo, another host), still ask. Past the first
+  ssh hop the prompt is text the remote side prints, so a fake prompt that copies that text exactly gets the
+  password without asking. It is never written to disk, and every check
+  `fill_once` makes before typing still runs on each fill. `retype:true` asks you to type it again,
+  `action:'forget_tag'` erases it, and `list` shows the kept tag names per pane (`paneTags`). At most 8 tags per
+  pane. The locker helper's protocol version is now 4 (3 for the kept tags, 4 for internal #342), so `bin/key-locker.exe` must come from this release
+  (internal #281).
+
+### Changed — Windows
+- **`terminal` `send` and `run` no longer paste into a split Windows Terminal tab, or one that changed on the way.**
+  Windows Terminal takes input only through the foreground, and `terminal` brings it in front and pastes without
+  asking (`desktop_act` asks first). It now checks the selected tab, and refuses with `WindowsTerminalTargetUnsafe`
+  (nothing typed; `context.detail` says which) when:
+  - the selected tab is split into panes, is not a terminal (the Settings tab), or cannot be read;
+  - the selected tab changed while the window was being brought in front. The window you were in is put back, and
+    `context.foregroundRestored:false` says when that did not work;
+  - another window came in front while the tab was read, after the terminal was brought in front;
+  - the server cannot read Windows Terminal's tabs at all (native UI Automation disabled with
+    `DESKTOP_TOUCH_DISABLE_NATIVE_UIA=1`, or an old native addon). Such a server pasted into Windows Terminal
+    before; it now refuses every time.
+
+  A terminal that is the window in front is not refused. The tab the client runs in is: when this server runs inside
+  Windows Terminal, it reads the title of the client's console and refuses a selected tab with that name
+  (`own_tab`), whatever status symbol either one shows. When that title cannot be read, the text is sent and
+  `hints.warnings` says the check could not run (internal #371). Right before pasting, it now puts the keyboard focus on the tab's terminal pane, so an
+  open find box or a focused tab item no longer takes the text (`send` answered `ok:true` with nothing run). When
+  the focus does not arrive, nothing is typed (`pane_not_focused`) (internal #370). `method:'foreground_flash'`
+  makes the same checks and refuses a minimized window (it does not restore one). With `focusFirst:false` nothing
+  is checked. `run` names the check in its `send_failed` warning (internal #286).
+
+  `keyboard(action:'type')` into Windows Terminal now makes the same checks, on its default road and with
+  `method:'foreground_flash'`. Before, it typed into a split tab's focused pane or an open find box and answered
+  `ok:true`, and the flash into the Settings tab lost the text with `ok:true`. Only a window read as Windows
+  Terminal is checked: unlike `terminal`, a window whose class cannot be read is typed into as before (internal
+  #372).
+- **The key locker says in the diagnostic log how each watch for a password prompt ended.** After a command such as
+  `ssh`, the locker watches the pane for a password prompt. A watch that ended without filling anything left no
+  trace. Now every end writes one line to the diagnostic log (`kind: "key_locker_poll"`):
+  - no prompt came before the watch timed out;
+  - a newer command replaced the watch, the session changed under it, the emergency stop was on, `fill_once` took the
+    pane, or the pane closed;
+  - the fill or capture ended, with the outcome and its reason (saved, filled, cancelled, declined, refused …);
+  - the watch failed, with the error's name and code, written once per watch.
+
+  It never contains a secret, an error message or other free text (internal #283).
+- **`key_locker` `fill_once` no longer types into a prompt that a background ssh made look like a password
+  prompt.** It types only when the console is not echoing, and an ssh started in the background
+  (`Start-Process ssh -NoNewWindow`) leaves the console that way while the shell's own `Read-Host` reads: the
+  secret went to that read. It now also declines, with `fill_aborted` code `other_reader`, unless the `ssh`, `sudo`,
+  `su` or `doas` on the pane's console is running in front (the shell, or a program like git, is waiting for it).
+  A kept tag's fill goes through the same check. Not covered: a script that starts ssh in the background and then
+  itself opens that process's handle (for example `$p.Handle`) passes the check (internal #333).
+- **A line break sent to a console window in the background is an Enter.** `keyboard` `type` (which goes to a
+  console window in the background by default) and `terminal` `send` in the background (all but the console paste
+  that `method: "auto"` uses for a line it runs) posted each line break as the character 0x0D, which PowerShell
+  shows as a literal `m`: the line was never run, and the reply was `ok: true`. In a console window `\n`, `\r`
+  and `\r\n` are now each one Enter key event, as a single Enter already was, so each line runs in order. Other windows still get the character, because an Enter key in a
+  dialog's text box would press its default button (internal #325).
+
+### Fixed — Windows
+- **`terminal send` into Windows Terminal runs a line that ends in a newline.** A trailing newline in the text did
+  not run it there: a single line stayed on the prompt, and text with a line break inside raised Windows
+  Terminal's multi-line paste warning, which held the paste. Both answered `ok:true`. The trailing newline is now
+  sent as the Enter when the text is pasted (typed text keeps its line breaks). Text with a line break inside also gets a warning that, in PowerShell, its last line may not
+  have run (internal #375).
+- **`terminal run` with `until:{mode:'exit'}` finishes in PowerShell inside Windows Terminal.** Every run there timed
+  out after 30 s with `BaselineMarkerLost`, with its last line left on the prompt: after a multi-line paste,
+  PowerShell's line editor drops the first Enter. In Windows Terminal a one-line command is now sent as one line,
+  and a command that throws still reports its exit code. Its echoed line is no longer part of `output`. A command
+  with a line break, a `#` or the stop-parsing token `--%`, or one that does not parse, can still time out there. A classic console is
+  unchanged (internal #374).
+- **`desktop_act` with a lease from a replaced view says to discover again, not that the element is gone.** A
+  later `desktop_discover` of the same window replaces the view its earlier leases came from. Acting with such a
+  lease was refused as `entity_not_found`, whose advice says the element may have been removed or renamed. It is
+  now refused as `lease_generation_mismatch` (discover again and use the new lease). A lease whose view was never
+  issued, or whose session has expired, still answers `entity_not_found` (internal #361).
+- **The npm launcher exits 1 after a failed download on Node 24.19, with no native assertion.** When the
+  release fetch failed (a 404, for example), it printed `Assertion failed: !(handle->flags & UV_HANDLE_CLOSING)`
+  after the real message and exited with another code. That came from Node.js itself, and Node 24.20 no longer does
+  it (internal #290).
+- **After an action that closes a dialog, `post.focusedWindow` names the window left in front, not the dialog.**
+  The window in front was read right after the action returned, before the dialog had let go. So pressing キャンセル
+  in Notepad's 名前を付けて保存 answered `"名前を付けて保存"` 9 times in 10, and pressing OK in a message box answered its
+  title every time. When a modal dialog was in front before or right after a successful action, the read now waits about
+  120 ms at most for another window to come to the front, and reads again. Modal means a window that disabled its owner,
+  or a standard dialog with no owner in the window list (a message box, the Run box). When the window left in front is one the post can name, such an action also reports
+  `windowChanged: true`. A dialog that stays open, or one the action opened, is reported as before, after the wait. A
+  modeless dialog such as Notepad's 検索 does not wait while Notepad stays enabled, nor does any other window. When `focusedWindow` is `null`,
+  `focusedWindowUnread` says why: `foreground_not_listed` (no window in front, or one the window list leaves out, such
+  as the desktop, the taskbar or an invisible window) or `foreground_unreadable` (internal #284).
+- **`desktop_state` `hasModal` now goes by what a modal does, not by window titles.** It used to look for words such
+  as Error, Confirm or 確認 in the titles of the windows on screen. So Notepad showing `error.log` was taken for a
+  dialog. Dialogs titled like their app were missed: Notepad's save prompt (「メモ帳」) and VS Code's Open File and
+  save prompt. `hasModal` is now true when a window on screen is disabled, which is what a modal dialog does to the
+  window it blocks. A message box with no owner still counts by its title. A file's properties sheet blocks no window
+  on screen and does not count. Not seen: a modal that an app draws inside its own window, or one that disables no
+  window on screen (its owner is hidden, or its framework blocks input without disabling the window). An app that disables its own window while it is busy reads as a modal (internal #269).
+- **`screenshot` `mode: 'background'` says when its title matched more than one window.** It captured the first
+  window whose title contained the text, with no word that others matched too. The reply now says how many
+  windows match, names the others by title and handle, and says to pass `hwnd` to capture another (internal #248).
+- **`terminal` `run` no longer tells you to run a command again when it could not find its output.** The run
+  finds its output by locating the text that was on screen before the send. When that text was redrawn
+  afterwards (a terminal opened seconds before and still settling, or a prompt that rewrites itself on Enter),
+  the command could still run, but the reply was `BaselineMarkerLost` with advice to rerun it, so the command
+  ran twice. The reply now says the command may have run, and to read the same terminal before sending it
+  again. The run itself is unchanged: it still waits out its time and answers `BaselineMarkerLost` with empty
+  output in that case (internal #241, still open for that).
+- **`desktop_discover` says when UI Automation was busy, instead of calling a window empty.** While another act
+  held UI Automation (a button that opened a modal message box), a discover of a different window waited out the
+  8 s native read and fell back to a second reader, which can see fewer controls, or none, in some windows. The
+  reply said `uia_no_elements`, as for a window with no controls. Such a read now carries `uia_read_while_busy`
+  instead, and is not remembered for later calls (internal #240).
+- **A type into Word's body is not passed on an empty read.** After typing, `desktop_act` reads the page text
+  back and refuses with `value_not_applied` only when it did not change. Right after a type, that read could
+  catch the page Word had just scrolled away from, whose visible text is empty, and an empty read counted as
+  "the text changed", so the check passed without having seen the page. An empty page body is now left out of
+  the read, and a read that saw no text where the page had text is read again; if no read sees the page, the
+  type passes unconfirmed, as an unreadable page always has (internal #237).
+- **`desktop_act` presses the control it discovered, not another one with the same text.** The UI Automation
+  click looked its element up by name alone, as a substring, so where the controls have no AutomationId (common
+  in WPF) another control with the same text earlier in the window could be the one pressed: a click on a
+  "Save" button pressed the "Save" menu item above it, and answered `ok: true`. The lookup now also matches the
+  control type discover read (internal #233).
+- **`screenshot` `detail: "text"` lists the controls of a window a PowerShell or cmd script shows.** A window
+  counted as a terminal when its owning process was a shell, so a WinForms form shown from a script, or
+  `Out-GridView`, came back with no actionables and an empty terminal text. Whether a window is a terminal is
+  now decided by the window's class: a classic console or Windows Terminal (internal #229).
+- **One window is one `desktop_discover` view, however its handle is spelled.** `target.hwnd: "500"` and
+  `"0x1F4"` name the same window but kept two separate views, so discovering it again under one spelling
+  left the leases from the other usable. They now share one view, and a new discover makes the older
+  leases stale under either spelling (internal #215).
+- **`scroll` `capture` no longer stops after one frame on pages that repeat.** On a page of equal-height
+  sections whose height divides the Page Down distance, one Page Down changed only the section numbers. The
+  page-end test compared two thin bands of the frame, saw no change, and answered `ok: true` with the first
+  screen only. Notepad, whose lines differ only by their text, lost the last screen the same way. When the window
+  reports its scroll position through UI Automation (Chrome and Notepad do), a position that moved means the page
+  has not ended, and once it has moved, the page ends only when it reaches the end of its range, whatever the
+  pixels show. Windows that report none end as before (internal #326).
+- **`scroll` `capture` and `read` no longer send keys to another window.** When Windows refused to bring the
+  target window to the front, they went on anyway. Ctrl+Home and Page Down then went into the window that was in
+  front, and `capture` answered `ok: true` with a single frame of that other window. `capture` now tries once more
+  with the forced request and refuses with `ForegroundRestricted` if the window still is not in front, before
+  sending anything. It checks again before every key and every frame. If the window loses the front before the first
+  frame, `capture` refuses the same way (at most Ctrl+Home went to the target, nothing to another window); after
+  that, it stops with the frames taken so far (`stoppedReason: "foreground_lost"`) rather than pull it back. `read` needs
+  the front only where it falls back to sending keys. For a window that takes page keys only in front, such as
+  Chrome, it asks with the forced request at the start, and when the window is not in front before a page key it
+  stops with `stoppedReason: "foreground_refused"` and keeps the pages it read. Neither brings forward a window on another virtual desktop (internal #326).
+- **Ctrl+C stops a command in a `key_locker` `launch_console` pane again.** In a classic console pane, Ctrl+C was
+  ignored, so a running command could not be interrupted. The pane inherited "ignore Ctrl+C" from the way it was
+  started. Its shell now turns normal Ctrl+C handling back on as it opens, whatever it inherited, and prints one line
+  in the pane if it cannot. Panes in Windows Terminal were not affected (internal #344).
+- **`excel` `run_vba` returns when the macro fails, instead of waiting for ever.** A runtime error in a hidden
+  run opened a VBA error dialog nobody could see, and the call never returned. The tool's server then timed out and
+  left Excel and the workbook behind. A runtime error now fails the call with `VbaMacroExecutionFailed` and the
+  VBA error number and text. A hidden run that has not returned after `timeoutSeconds` (new, default 30) has its
+  own Excel ended and fails the call the same way. This covers a compile error, a MsgBox or InputBox, `End`, and
+  an endless loop. A visible run is timed only when you pass `timeoutSeconds`, since you may be answering its
+  MsgBox or working in that Excel. A `Sub` that takes required arguments is now refused before Excel starts, since
+  run_vba calls it with none. The name `DesktopTouchRunGuard` is now taken by the tool (internal #350).
+- **`excel` `run_vba` runs the macro.** The module the code went into was named after the macro, and Excel then
+  refused every run with "cannot run the macro" (0x800a03ec), whatever the code. The module now has its own
+  name (#895).
+- **`excel` `run_vba` no longer leaves a workbook with your macro behind.** Each run saved a `.xlsm` with the
+  macro's code into `%LOCALAPPDATA%\desktop-touch-mcp\trusted-vba` and never removed it. The workbook is now
+  removed once the macro has run, and any left from earlier runs is removed at the start of the next one
+  (internal #336).
+- **`excel` `run_vba` no longer leaves Excel running after a failed run.** Each failed run left one Excel with no
+  window, holding that run's workbook open until you ended it or signed out. A hidden run now closes its workbook
+  whether the macro ran or failed, and its Excel is quit when nothing else is open in it. A visible run
+  (`visible:true`) leaves its Excel window for you to close, as before, and keeps the workbook on screen when the
+  macro fails. A hidden Excel still stays running when the macro left another workbook open (internal #345).
+- **A control character sent to a console window in the background acts as its Ctrl key.** `terminal` `send` and
+  `keyboard` `type` in the background typed U+0003 as the letter `c` (and dropped the Ctrl of the others), so a
+  "Ctrl+C" never stopped anything and left a stray `c` on the next line. U+0001 to U+001A (other than Tab,
+  Backspace, and the line breaks, which stay Enter) are now sent as Ctrl + their letter; U+0003 interrupts a
+  running command or `cmd` as the real Ctrl+C does, cancels a PowerShell line at its prompt, and is passed to the
+  remote side inside `ssh`. Like the real key, it also stops other programs running in that console. It must be a
+  send of its own (the command first, then `"\u0003"` alone): PowerShell drops input that arrives with it, so a
+  U+0003 with other text in the same call is refused (`InvalidArgs`), and `pressEnter` adds no Enter after it.
+  It needs `bin/console-input.exe`; without it a Ctrl+C is not sent. A `launch_console` window ignores Ctrl+C
+  for now (internal #340).
+- **A password the key locker captured is written to disk only when you press Save.** When autofill captures a new
+  password, it was stored (encrypted) at once and erased if you chose Not now or Never; if the server went away
+  while the "Save this secret for next time?" window was open, it stayed on disk under an id nothing pointed to.
+  It is now held in the locker's memory until you press Save. If the locker cannot write it then, it is erased
+  and asked for again next time (internal #342).
+- **`terminal` `read` and the key locker read a `launch_console` window by its handle, whatever its title.** Two
+  classic locker windows ssh'd to the same host both get the title `user@host: ~`; reading either by `paneId`
+  answered `TerminalWindowNotFound`, and `fill_once` declined `prompt_unreadable`, until one of the titles was
+  changed. The same could happen for a moment while ssh changed the title at login. A classic pane is now read
+  from its own window; a Windows Terminal pane still goes by its tab title (internal #331, #337).
+- **The key locker's windows close themselves after about 3 minutes, and say so.** A password or confirm window
+  left open stayed on screen after the server had stopped waiting: `fill_once` answered that the request timed out,
+  with `cleanupFailed` and "the locker refused the write" although nothing was typed, and a password typed later
+  went nowhere. The window now closes within about 3 minutes of the request as a cancel (counted from when the
+  server asked, so a window that waited behind another one still closes in time), says so when it opens, and
+  `fill_once` answers `reason:"dialog_timeout"`; `save` answers `captured:false` with `timedOut:true`
+  (internal #338).
+- **`key_locker` no longer reports a password as typed while the console is selecting text.** In a console window in
+  selection mode (Mark, or text selected with the mouse), the console holds input until the selection ends:
+  `fill_once` answered `filled:true` / `verified`, but the password sat unread, and the prompt kept waiting. The
+  locker now declines any write while a selection is in progress, with `fill_aborted` code `console_selecting` and
+  a hint to press Esc in that window. `fill_once` also runs the locker's checks before it opens the password
+  window, so you are not asked to type a password that would then be refused (internal #335).
+- **Text sent to a console window in the background keeps runs of the same character.** `terminal` `send` with
+  `method:"background"` (and `keyboard` `type` to a console in the background, which goes the same way) into
+  PowerShell 7 lost repeated characters: `ssh -p 2222` ran as `ssh -p 2`, `--git` as `-git`, and the reply still
+  said `ok:true`. The console merged each run of posted characters into one and lost its count. Text for a console
+  window is now written into its input as key presses by a small helper, `bin/console-input.exe`, which the console
+  does not merge, in one run per send (the Enter too), and the reply says `channel:"console_input"`; other windows
+  still get posted characters. If the helper cannot start (it needs the .NET 10 runtime), the old way is used.
+  A run that may have written part of the text is reported as incomplete, never sent again (internal #334).
+- **`key_locker` `launch_console` opens a Windows Terminal tab where Node said `wt.exe` was missing.** Its default
+  (a tab in Windows Terminal) answered `KeyLockerWtUnavailable: Windows Terminal (wt.exe) was not found` on a
+  machine that has it (found with Node v24.20.0): `wt.exe` is an app-execution alias, and that Node reports such a
+  file as missing when asked whether it exists. The check now reads the alias itself. `host:'classic'` was not affected.
+
+### Added — macOS (preview)
+- **A window can be targeted by its id, so a window the app retitles is not lost.** `desktop_discover` takes
+  `target.windowId` and `screenshot` takes `windowId`, in place of a title; `desktop_state` lists each window's
+  `windowId` in `windows[]`. The id stays the same when the app retitles the window — TextEdit naming a new document
+  after its first line, a Finder window moved to another folder — where a discover by the old title answered
+  `no_window_matches_title`. A discover by id answers the window's current title in `target.title`, and the read after
+  an act stays on that window. A sheet has an id of its own (TextEdit's save sheet), which reads only the sheet. A closed
+  window answers `no_window_with_id`. An off-screen window that Accessibility does not show answers `window_not_shown`:
+  it was closed (an app can keep a closed sheet's window listed) or it is on another Space, so after an act the diff does
+  not claim its entities disappeared. A title and an id together are refused (internal #265).
+- **`desktop_act` can open Finder's sidebar entries.** They came back as texts that could only be read, so a caller
+  could not move the window to another folder. Each is now a `listitem` named by its text, and `invoke` moves the window
+  there. `auto` and `click` do not open one. Just before opening, the act checks that the entry is still the one it was
+  named for; another is refused and nothing is opened. An entry whose name another entry in the window shows is not
+  offered. Finder answers an error even when it opened, so the act answers `ok` with `open.confirmed: false` and
+  `next: refresh_view`; discover again by the window's id, without a target, or by the new window title. List rows are not offered yet
+  (internal #259; rows: #365).
+- **`desktop_discover` can list the app's menu bar (`menuBar: true`).** Each item is a `menuitem` named by its path,
+  such as `表示 > 科学計算`, and `desktop_act` `click` presses it without bringing the app forward. Some buttons
+  that open a menu answer `ok` and open nothing (Calculator's mode button); the same choice is usually in the
+  menu bar. The Apple menu is left out. Reading a large app's menu bar adds up to about 2 s, so it is read only
+  when asked (internal #258).
+
+### Fixed — macOS (preview)
+- **`desktop_act` with a lease from a replaced view answers `lease_generation_mismatch`, not `entity_not_found`.** A
+  later `desktop_discover` of the same window replaces the view its earlier leases came from; acting with one of
+  them now says so. Discover again and use the new lease. The tool and server descriptions name it (internal #361).
+- **`desktop_act` no longer presses the next row's button when the leased row went away.** Rows of a list often
+  have alike buttons (each row's Delete). When a row above the leased one was removed and the next row moved into its
+  place, the act took that row's button for the leased one and pressed it: in Safari, R1's Delete deleted R2. For an
+  element that has an alike one in the window, the act now also checks the elements next to it, as discovered. When
+  they changed, the act is refused with `entity_not_found` and nothing is pressed; discover again. A change farther
+  away (more than three elements on either side) does not refuse it, but a text right next to it that keeps changing (a
+  clock) does. Not covered: a button alone in its own container, or a row's name held inside another element, such as a
+  heading; and an element whose neighbours the discover did not read in full (internal #271; those cases: #367).
+- **`desktop_discover` says whether a checkbox is ticked and which option a pop-up shows.** A checkbox, radio button or
+  pop-up came back as a `button` with no state, so a caller could not tell whether a box was ticked or which option
+  was chosen. Their state now comes back as `value`: `1` on, `0` off and `2` mixed for a checkbox or radio button
+  (for a tab, `1` is the selected tab), `1` expanded and `0` collapsed for a disclosure triangle, and the text a
+  pop-up shows (the chosen option; a pull-down menu shows its title). Choosing an option is not added (internal #262).
+- **`desktop_act` `type` reaches a web page's text field that does not have the focus.** Safari accepted the write
+  to an unfocused `<input>` but kept it empty, and the act answered `value_not_applied`. Clicking the field first
+  helped. When a write leaves a web page's field unchanged and the field has no focus, the act now presses it once,
+  which focuses it without bringing Safari forward, and writes again. Native fields are not pressed. Adding text with `append: true` to such a field still
+  answers `value_not_applied`: Safari ignores that kind of insertion even with the focus (internal #261).
+- **A window's close, minimize, zoom and full-screen buttons are named in the app's language.** They came back in
+  English (`Close window`) beside controls named in Japanese, so a `query` such as "閉じる" did not find them. They now
+  carry the name macOS gives them in that app first, with the English after it: `閉じるボタン (Close window)`. An app
+  running in English keeps `Close window` (internal #264).
+- **`desktop_act` no longer reports a Finder rename that did not happen.** A file name in a Finder window was offered
+  as a text field you could `type` into. The write changed only what the window showed: the file kept its name (until
+  the window was reopened), and the reply was `ok: true`. A name that stands for a file is now a `label` you can read,
+  and `type` on it answers `action_not_offered` with nothing written. Finder's own rename box, opened with Return,
+  is still a text field, but the file is renamed only when Return is pressed there, which these tools cannot do yet
+  (internal #256).
+
+## [2.4.0] - 2026-10-30 — Line breaks are typed as Enter, and typing, browser clicks and docking say when they did not do what was asked
+
+A minor version because some calls that answered `ok: true` now refuse: a `keyboard` `type` of a space or line break by
+keystroke with the focus on a button (`FocusedControlTakesNoText`), a `browser_click` on a tab its window is not showing
+(`BrowserPointCovered`), and a `window_dock` of a window that stays maximized. Replies also gain fields
+(`sizeDiffers`, `hints.focusTakesNoText`, `context.activatedTab`), and `browser_click` takes `forceFocus`.
+
+### Changed — Windows
+- **`desktop_act` click on a text field puts the focus in it when the window was named by handle.** A web page's
+  text area or input has no Invoke in UI Automation, and a click aimed by handle, which does not finish as a
+  coordinate click, answered `aim_route_failed` on every build. A text field (`Edit`) with no Invoke
+  now has the keyboard focus moved into it, which is what the click was for. When the focus is not moved (a browser
+  window behind another one is left where it is), the click is refused as before. A click aimed by title still
+  finishes as a coordinate click (internal #324).
+- **`desktop_act` no longer refuses a field inside a page's modal panel because of that panel.** A web page's side
+  panel marked `role="dialog" aria-modal="true"` reads through UI Automation as a modal window, and an act on its
+  own text area was refused with `modal_blocking` naming the panel. A modal window is no longer counted against an
+  element below it in the tree `desktop_discover` read; a field outside it is still refused. Behind a real
+  `<dialog>` opened with `showModal()` the page's fields leave the tree, so none is let through (internal #321).
+- **`focus_window` with `chromeTabUrlContains` finds the window by the title it had before the switch.** A browser
+  window's title is the title of the tab it shows, so the window's title copied before the call stopped matching once the tab
+  was activated: the tab was switched and the reply was `WindowNotFound`. Windows the title names now are tried
+  first, as before; then a window the title named before the switch, if it now shows the activated tab. When no window is found, the
+  reply's `context.activatedTab` names the tab that was activated (internal #320).
+- **`window_dock` says when the window did not take the size, and places it in the corner at the size it kept.** A window with a minimum
+  size of its own (Edge will not go below 516 px wide) was left at its own width with its edge past the screen, and
+  the reply was `ok: true` with nothing flagged. It is now placed in the corner at the size it kept (a window larger than the work area keeps its top-left
+  corner inside it, so its title bar stays reachable), and the reply
+  carries `sizeDiffers` (`"width"`, `"height"`) and says so in `hint`. A window that stays maximized is not docked:
+  `ok: false` (internal #317).
+- **A line break typed by keystroke is a plain Enter.** `keyboard` `type` and `terminal` `send` by keystroke sent
+  `\n` as Ctrl+Enter (the key Windows names for LF): a browser text area got no line break, and in chat and mail
+  apps Ctrl+Enter sends. `\r\n` was Enter then Ctrl+Enter, two line breaks in Notepad. Now `\n`, `\r` and `\r\n`
+  are each one Enter, and the focus leash never splits `\r\n` across two chunks. A paste is unchanged
+  (internal #323).
+- **`keyboard` `type` no longer presses a button the focus is on, and says when the focus takes no text.**
+  With the keyboard focus on a control that takes no text — a button, check box, radio button, link, menu item or
+  tab — a space sent by keystroke pressed it, and a paste of 180 characters answered `typed: 180` with nothing
+  inserted. Text sent by keystroke with a space or a line break is now refused with `FocusedControlTakesNoText` and
+  `context.focusedType` before anything is sent, `replaceAll`'s Ctrl+A included. Other text, and any paste, is sent
+  as before, because some windows take the keys themselves with the focus on a button (Calculator takes `12+3=`
+  after a digit was clicked); the reply then carries `hints.focusTakesNoText` and a warning that nothing was inserted
+  unless the window handles the keys. Text boxes, documents, combo boxes (Chromium's web text inputs), list items,
+  a web link (Chromium gives it a value), and a focused control UI Automation cannot read, are typed into as before (internal #322).
+- **`browser_click` on a tab behind another tab no longer clicks the tab in front.** When the browser window was
+  already in front, the click landed on whichever tab its window showed, pressing that page's own button, and
+  answered `ok: true`. It now refuses with `BrowserPointCovered` and `context.coveredBy: "tab"` when another tab of
+  the same window is showing, and nothing is clicked. (When two browser windows sit at the same place, the tab is
+  brought forward to tell which window holds it, as before, so it then shows and is clicked.) The refusal names the tab (`context.target`) and
+  the tab showing (`context.showing`) and says how to select it. When the window is brought forward, the tab still
+  comes forward with it, as before. With the display off every page reads hidden; then it cannot tell which tab is
+  showing and clicks as before (internal #318).
+- **A `browser_*` call without `tabId` skips the browser's sign-in and consent dialogs.** It used the first target
+  of type page, which can be one of them: Edge listed its sync dialog (`edge://sync-confirmation-dialog`) ahead of
+  the page, and `browser_click` looked for the selector there. Such a dialog is now skipped while a page exists, and
+  the guard and the `scroll` wheel route, which took the first target of any type (an extension's background page,
+  a service worker), use the same tab as the call. A New Tab or settings tab in front is still the one used
+  (internal #308).
+- **Bringing a maximized window forward keeps it maximized.** `focus_window`, `browser_click`, `keyboard`,
+  `mouse_click`, `terminal` and the scroll tools turned a maximized window to its normal size when they brought
+  it forward. Only a minimized window is restored now, and one minimized from maximized comes back maximized.
+  `window_dock` still turns a maximized window to its normal size before resizing it (internal #307).
+- **`browser_click` takes `forceFocus`, and says so when another app's window keeps the browser behind it.**
+  When Windows keeps another app's window in front of the tab's browser window (an Edge window behind Chrome),
+  the click is still refused with `BrowserPointCovered` and nothing is clicked; the refusal now says that
+  `forceFocus: true` brings the browser window forward by force (AttachThreadInput), as `keyboard`,
+  `mouse_click` and `terminal` already allow. It is off by default (and follows `DESKTOP_TOUCH_FORCE_FOCUS`).
+  With it on, the point is still checked before clicking (internal #305).
+- **A keyboard or UI Automation write refused because two windows share a title now says when one of them is
+  minimised.** A window with the same title that is only minimised (the same page minimised in another browser)
+  still counts, and the write is still refused with `ambiguous_target` rather than sent to a window you may not
+  have meant. The refusal now names the minimised window's handle and the handle of the one on screen, and for
+  `keyboard` it adds that `windowTitle: "@active"` reaches the window in front (internal #309).
+
+## [2.3.4] - 2026-10-28 — The server exits when its client is gone, and window handles name only the window they mean
+
+Thanks to @boluogiegie for reporting #859, with the measurements and a bounded reproduction script.
+
+### Security
+- **Dependencies with open advisories were updated.** rustls 0.23.45 → 0.23.46 (GHSA-c8m5-c952-6cm4,
+  GHSA-h2v8-394m-p7vv, GHSA-w44r-93j7-qv28, GHSA-vp88-798v-h67f; it comes in through the ONNX Runtime
+  bindings) and qs 6.15.2 → 6.17.0 (GHSA-6pq8-jhm2-2vcw; it comes in through the MCP SDK's HTTP transport).
+
+### Fixed — Windows
+- **The server exits when its client stops reading its error output, instead of looping (#859).**
+  When the pipe the client reads the server's stderr from was closed while the server kept running
+  (for example, the client or the launcher above the server was killed), every report of the failed
+  write failed again, and the server stayed alive writing about 2,500 error records a second to its
+  diagnostic log. A 1.16.0 server, whose log had no size cap, filled a system drive overnight. 2.x
+  rotates the log, but the process still never ended. The server now stops writing to a broken stderr
+  and shuts down, reports an uncaught error only once, and exits within 20 seconds of starting to shut
+  down even if its cleanup never finishes.
 - **A window handle past 64 bits no longer reaches another window.** The native helpers read a handle
   from JavaScript as its low 64 bits, so `18446744073709556276` (2^64 + 0x1234) acted on window
   `0x1234`; on Windows, `scroll` with 2^64 plus a real window's handle scrolled that window. The tools
   that take `hwnd` (`screenshot`, `get_ui_elements`, `scroll`, `keyboard`, the input pipeline and
   `desktop_discover`) now refuse a value that names no window — zero, negative, past 64 bits, or a
-  pseudo-handle such as `HWND_BROADCAST` — as `WindowNotFound` (internal #303). The native helpers read
+  pseudo-handle such as `HWND_BROADCAST` — as `WindowNotFound`, or `InvalidArgs` from
+  `desktop_discover` (internal #303). The native helpers read
   such a value as no window, and posting a message, pasting into a console, the IME and focusing now
   fail for it instead of acting on the server's own thread.
+- **A window handle between 2^32 and 2^64 no longer reaches another window.** Windows reads only the
+  low 32 bits of a handle, so `4294971956` (2^32 + 0x1234) acted on window `0x1234`. Such a value is
+  now refused the same way as one past 64 bits; a handle whose high 32 bits are all ones and bit 31 is
+  set (a 32-bit handle sign-extended) is still read (internal #314).
+- **A packaged app's frame window is named as frozen when its app is.** A hidden packaged app (Settings,
+  for one) has two windows: the frame, owned by ApplicationFrameHost, which Windows never suspends, and
+  the app's own content window. Only the content was tested, so `windows[]` never marked the frame
+  `isFrozen`, and `desktop_discover` by the frame's handle could read the suspended app's last frame
+  as its contents. The frame is now tested through its content: its child window while shown, and the
+  app's own window found by the frame's AppUserModelID while hidden (internal #250). A minimised window
+  is now asked too, as a packaged app's frame is minimised without being hidden. A frame with no
+  AppUserModelID, or whose app has no window, is still not marked.
+- **`keyboard` with `windowTitle: "@active"` types into the foreground window when another window
+  has the same title.** `@active` was turned into the foreground window's title and the windows were
+  counted by that title again, so a second window showing the same page (minimised, for one) made the
+  call stop with `ambiguous_target`. `@active` now holds the foreground window by its handle, as `hwnd`
+  does (internal #309). A plain `windowTitle` still counts every window it matches.
 - **`desktop_discover` names a frozen window as frozen when UI Automation cannot read it.** A hidden
   packaged app that Windows has suspended (Settings, for one) answered `entityZeroReason:
   "window_frozen"` when targeted by its handle, but `all_providers_failed` by its title. That told the

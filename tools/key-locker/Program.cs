@@ -38,7 +38,11 @@ internal static class KeyLocker
 {
     // "2" (PR #806): capture carries label/note/purpose. Bumped so a stale helper is refused at hello instead
     // of showing a fill_once dialog with an opaque id and a [Save] button.
-    private const string ProtocolVersion = "2";
+    // "3" (internal #281): capture carries `tag` (a fill_once secret kept for the pane's life) and `prompt`
+    // takes kind "fill_kept". A "2" helper would show "not saved" for a kept secret and refuse the confirm.
+    // "4" (internal #342): capture takes purpose "pending" (held in memory) and the `persist` verb writes it to disk
+    // on [Save]. A "3" helper would write every autofill capture to disk at once, the orphan #342 closes.
+    private const string ProtocolVersion = "4";
     private const int MaxClientRejects = 8;
 
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -304,7 +308,9 @@ internal static class KeyLocker
                 case "capture": HandleCapture(server, id, key, line); break;
                 case "exists": WriteReply(server, id, true, _store.Exists(key) ? "1" : "0", null); break;
                 case "delete": WriteReply(server, id, true, _store.Delete(key) ? "1" : "0", null); break;
+                case "persist": WriteReply(server, id, true, _store.Persist(key) ? "1" : "0", null); break;
                 case "inject": HandleInject(server, id, key, line); break;
+                case "probe": HandleProbe(server, id, line); break;
                 case "mint_ticket": HandleMintTicket(server, id, key, line); break;
                 case "prompt": HandlePrompt(server, id, line); break;
                 case "shutdown": WriteReply(server, id, true, "bye", null); return;
@@ -319,28 +325,39 @@ internal static class KeyLocker
     /// Optional SECRET-FREE frame fields tell the user what the entry is for (internal #277): `label` (the
     /// target — a binding URI, or the locker console a fill_once writes into; falls back to the key),
     /// `note` (the assistant's stated reason, shown as the assistant's words) and `purpose` ("fill_once" =
-    /// a one-time entry that is not saved). A malformed field is ignored, never fatal.
+    /// a one-time entry that is not saved; "pending" = the capture loop's entry, held in memory until `persist`,
+    /// internal #342; anything else = written to store.json at once) and `tag` (internal #281: with "fill_once", the entry is kept in
+    /// memory under that tag until the pane closes — the dialog says so). A malformed field is ignored, never fatal.
     private static void HandleCapture(NamedPipeServerStream server, long id, string key, string line)
     {
         if (string.IsNullOrEmpty(key)) { WriteReply(server, id, false, "", "missing_key"); return; }
-        string label = key, note = "";
-        bool once = false;
+        string label = key, note = "", tag = "";
+        bool once = false, pending = false;
+        var closeAt = DialogDeadline.Default();
         try
         {
             using var doc = JsonDocument.Parse(line);
             var root = doc.RootElement;
+            closeAt = DialogDeadline.FromFrame(root);
             if (root.TryGetProperty("label", out var l) && l.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(l.GetString())) label = l.GetString()!;
             if (root.TryGetProperty("note", out var n) && n.ValueKind == JsonValueKind.String) note = PlainLine(n.GetString() ?? "");
-            once = root.TryGetProperty("purpose", out var p) && p.ValueKind == JsonValueKind.String && p.GetString() == "fill_once";
+            var purpose = root.TryGetProperty("purpose", out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
+            once = purpose == "fill_once";
+            // internal #342: the capture loop's "pending" capture is held in memory until `persist` ([Save]), so a
+            // server that goes away during the save offer leaves nothing on disk.
+            pending = purpose == "pending";
+            if (root.TryGetProperty("tag", out var t) && t.ValueKind == JsonValueKind.String) tag = PlainLine(t.GetString() ?? "");
         }
         catch { /* the frame already parsed once in RunControlLoop; keep the key-only defaults */ }
         string? secret = null;
-        try { secret = _app!.Dispatcher.Invoke(() => SecureDialog.Prompt(label, note, once)); }
+        var timedOut = false;
+        try { (secret, timedOut) = _app!.Dispatcher.Invoke(() => SecureDialog.Prompt(label, note, once, once ? tag : "", closeAt)); }
         catch (Exception e) { Console.Error.WriteLine($"[key-locker] dialog failed: {e.Message}"); }
 
         if (_serverGone) return; // internal #282: nobody is left to use it, and an autofill capture must not reach store.json
-        if (secret == null) { WriteFrameReplyCaptured(server, id, false, false); return; }
+        if (secret == null) { WriteFrameReplyCaptured(server, id, false, false, timedOut); return; }
         if (once) _store.CaptureEphemeral(key, secret); // fill_once: memory only, never store.json
+        else if (pending) _store.CapturePending(key, secret); // memory until `persist` (internal #342)
         else _store.Capture(key, secret);
         var rt = _store.RoundTripOk(key, secret); // in-process verify; secret stays local
         WriteFrameReplyCaptured(server, id, true, rt);
@@ -364,27 +381,33 @@ internal static class KeyLocker
     /// W-3.5: the SECRET-FREE confirm/offer backstop dialog (ADR seed §4). Shows the binding LABEL only —
     /// never a secret, and it touches NO store entry — so the pipe carries only {kind,label} in and the
     /// user's {choice} out. `kind="confirm"` (MATCH backstop) → "autofill"/"type_it"; `kind="offer"`
-    /// (NO-MATCH save) → "save"/"not_now"/"never". A dialog failure normalizes to the FAIL-CLOSED choice
-    /// (the loop then declines/discards) — never a spuriously-permissive one.
+    /// (NO-MATCH save) → "save"/"not_now"/"never"; `kind="fill_kept"` (internal #281: before a kept fill_once
+    /// tag is filled, with the frame's `note` and `tag`) → "fill"/"fill_always"/"cancel". A dialog failure normalizes to the
+    /// FAIL-CLOSED choice (the loop then declines/discards) — never a spuriously-permissive one.
     private static void HandlePrompt(NamedPipeServerStream server, long id, string line)
     {
-        string kind, label;
+        string kind, label, note, tag;
+        DateTimeOffset closeAt;
         try
         {
             using var doc = JsonDocument.Parse(line);
             var root = doc.RootElement;
+            closeAt = DialogDeadline.FromFrame(root);
             kind = root.TryGetProperty("kind", out var k) && k.ValueKind == JsonValueKind.String ? k.GetString() ?? "" : "";
             label = root.TryGetProperty("label", out var l) && l.ValueKind == JsonValueKind.String ? l.GetString() ?? "" : "";
+            note = root.TryGetProperty("note", out var n) && n.ValueKind == JsonValueKind.String ? PlainLine(n.GetString() ?? "") : "";
+            tag = root.TryGetProperty("tag", out var t) && t.ValueKind == JsonValueKind.String ? PlainLine(t.GetString() ?? "") : "";
         }
         catch { WriteReply(server, id, false, "", "bad_prompt"); return; }
-        if (kind != "confirm" && kind != "offer") { WriteReply(server, id, false, "", "bad_prompt"); return; }
+        if (kind != "confirm" && kind != "offer" && kind != "fill_kept") { WriteReply(server, id, false, "", "bad_prompt"); return; }
+        if (kind == "fill_kept" && tag.Length == 0) { WriteReply(server, id, false, "", "bad_prompt"); return; }
 
         string choice;
-        try { choice = _app!.Dispatcher.Invoke(() => PromptDialog.Prompt(kind, label)); }
+        try { choice = _app!.Dispatcher.Invoke(() => PromptDialog.Prompt(kind, label, note, tag, closeAt)); }
         catch (Exception e)
         {
             Console.Error.WriteLine($"[key-locker] prompt dialog failed: {e.Message}");
-            choice = kind == "confirm" ? "type_it" : "not_now"; // fail-closed
+            choice = PromptDialog.FailClosed(kind);
         }
         if (_serverGone) return; // internal #282: the pipe is gone with the server
         WriteReply(server, id, true, choice, null);
@@ -398,15 +421,7 @@ internal static class KeyLocker
     private static void HandleInject(NamedPipeServerStream server, long id, string key, string line)
     {
         if (string.IsNullOrEmpty(key)) { WriteReply(server, id, false, "", InjectAbort.NoSecret); return; }
-        InjectTarget target;
-        try
-        {
-            using var doc = JsonDocument.Parse(line);
-            if (!doc.RootElement.TryGetProperty("t", out var t) || t.ValueKind != JsonValueKind.Object)
-            { WriteReply(server, id, false, "", "bad_target"); return; }
-            target = ParseInjectTarget(t);
-        }
-        catch { WriteReply(server, id, false, "", "bad_target"); return; }
+        if (!TryParseFrameTarget(line, out var target)) { WriteReply(server, id, false, "", "bad_target"); return; }
 
         string? abort = InjectAbort.NoSecret;
         var injected = false;
@@ -417,6 +432,30 @@ internal static class KeyLocker
         if (!found) { WriteReply(server, id, false, "", InjectAbort.NoSecret); return; }
         if (!injected) { WriteReply(server, id, false, "", abort ?? "executor_failed"); return; }
         WriteFrame(server, $"{{\"id\":{id},\"ok\":true,\"r\":\"\",\"injected\":true,\"verified\":true}}");
+    }
+
+    /// The frame's `t` target, as `inject` and `probe` both read it (one parser, so they cannot disagree).
+    private static bool TryParseFrameTarget(string line, out InjectTarget target)
+    {
+        target = default;
+        try
+        {
+            using var doc = JsonDocument.Parse(line);
+            if (!doc.RootElement.TryGetProperty("t", out var t) || t.ValueKind != JsonValueKind.Object) return false;
+            target = ParseInjectTarget(t);
+            return true;
+        }
+        catch { return false; }
+    }
+
+    /// internal #335: the `inject` checks without a secret or a write (Win32Input.Probe). Replies ok, or the
+    /// abort code the write would get. Secret-free: the frame carries only the target.
+    private static void HandleProbe(NamedPipeServerStream server, long id, string line)
+    {
+        if (!TryParseFrameTarget(line, out var target)) { WriteReply(server, id, false, "", "bad_target"); return; }
+        var abort = Win32Input.Probe(in target);
+        if (abort != null) { WriteReply(server, id, false, "", abort); return; }
+        WriteReply(server, id, true, "", null);
     }
 
     /// Mint a single-use ticket + per-injection serving pipe for the askpass helper to fetch the
@@ -541,8 +580,8 @@ internal static class KeyLocker
         public string acceptedAt { get; set; } = "";
     }
 
-    private static void WriteFrameReplyCaptured(Stream s, long id, bool captured, bool rt)
-        => WriteFrame(s, $"{{\"id\":{id},\"ok\":true,\"r\":\"\",\"captured\":{(captured ? "true" : "false")},\"rt\":{(rt ? "true" : "false")}}}");
+    private static void WriteFrameReplyCaptured(Stream s, long id, bool captured, bool rt, bool timedOut = false)
+        => WriteFrame(s, $"{{\"id\":{id},\"ok\":true,\"r\":\"\",\"captured\":{(captured ? "true" : "false")},\"rt\":{(rt ? "true" : "false")}{(timedOut ? ",\"timedOut\":true" : "")}}}");
 
     private static void WriteReply(Stream s, long id, bool ok, string result, string? err)
     {
@@ -602,6 +641,9 @@ internal sealed class LockerStore
     // to store.json — so if the MCP server dies mid-dialog (e.g. the emergency stop exits it), the secret dies
     // with this helper instead of persisting under an id nothing points to (win2 F6).
     private readonly Dictionary<string, string> _ephemeral = new(StringComparer.Ordinal);
+    // internal #342: the capture loop's secret before the user's [Save] — memory only, and the ONLY kind `Persist`
+    // may move to store.json (a fill_once / kept-tag secret was promised never to reach disk).
+    private readonly Dictionary<string, string> _pending = new(StringComparer.Ordinal);
 
     public LockerStore(string dir)
     {
@@ -644,19 +686,47 @@ internal sealed class LockerStore
         _ephemeral[id] = Convert.ToBase64String(blob);
     }
 
+    /// internal #342: the capture loop's secret before [Save]: in memory only (see `_pending`).
+    public void CapturePending(string id, string secret)
+    {
+        var blob = ProtectedData.Protect(Encoding.UTF8.GetBytes(secret), Entropy, DataProtectionScope.CurrentUser);
+        _pending[id] = Convert.ToBase64String(blob);
+    }
+
+    /// internal #342: write a pending entry to store.json (the user pressed [Save]). False when there is none, or
+    /// when the file cannot be written — then the entry stays pending (memory) and store.json is as it was.
+    public bool Persist(string id)
+    {
+        if (!_pending.TryGetValue(id, out var b64)) return false;
+        _entries[id] = b64;
+        try { Save(); }
+        catch (Exception e)
+        {
+            _entries.Remove(id);
+            // Save() may have written store.json.tmp (with this secret in it) before the replace failed: remove
+            // it, or the orphan #342 removes would sit beside store.json (codex on #894).
+            try { File.Delete(_path + ".tmp"); } catch { /* best-effort; nothing else writes .tmp */ }
+            Console.Error.WriteLine($"[key-locker] persist failed: {e.GetType().Name}");
+            return false;
+        }
+        _pending.Remove(id);
+        return true;
+    }
+
     private bool TryBlob(string id, out string b64)
     {
         if (_entries.TryGetValue(id, out var persisted)) { b64 = persisted; return true; }
         if (_ephemeral.TryGetValue(id, out var once)) { b64 = once; return true; }
+        if (_pending.TryGetValue(id, out var held)) { b64 = held; return true; }
         b64 = "";
         return false;
     }
 
-    public bool Exists(string id) => _entries.ContainsKey(id) || _ephemeral.ContainsKey(id);
+    public bool Exists(string id) => _entries.ContainsKey(id) || _ephemeral.ContainsKey(id) || _pending.ContainsKey(id);
 
     public bool Delete(string id)
     {
-        if (_ephemeral.Remove(id)) return true;
+        if (_ephemeral.Remove(id) || _pending.Remove(id)) return true;
         var r = _entries.Remove(id); if (r) Save(); return r;
     }
 
@@ -717,12 +787,19 @@ internal static class SecureDialog
 {
     /// `label` names the target (locker-derived, never a pane's live title or prompt text). `note` is the
     /// assistant's stated reason — shown, but marked as the assistant's words, since it may be wrong.
-    /// `once` = a fill_once entry: typed into one prompt, then deleted (the button says so).
-    public static string? Prompt(string label, string note = "", bool once = false)
+    /// `once` = a fill_once entry: typed into one prompt, then deleted (the button says so). `tag` (internal
+    /// #281, with `once`): the entry is instead kept in this helper's memory under that tag until the pane
+    /// closes, and each later fill asks first — the dialog says so.
+    /// `timedOut`: the window closed itself at `DialogDeadline.After` with nothing entered (internal #338).
+    public static (string? secret, bool timedOut) Prompt(string label, string note = "", bool once = false, string tag = "",
+        DateTimeOffset? closeAt = null)
     {
+        var deadline = closeAt ?? DialogDeadline.Default();
+        if (DialogDeadline.Passed(deadline)) return (null, true); // queued past the server's wait: never show it
         string? result = null;
+        var keep = once && tag.Length > 0;
         var pwd = new PasswordBox { Margin = new Thickness(10, 4, 10, 12), FontSize = 18, Width = 360 };
-        var ok = new Button { Content = once ? "Fill once" : "Save", Width = 90, Margin = new Thickness(4), IsDefault = true };
+        var ok = new Button { Content = keep ? "Fill and keep" : once ? "Fill once" : "Save", Width = keep ? 110 : 90, Margin = new Thickness(4), IsDefault = true };
         var cancel = new Button { Content = "Cancel", Width = 90, Margin = new Thickness(4), IsCancel = true };
 
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
@@ -730,7 +807,12 @@ internal static class SecureDialog
         buttons.Children.Add(cancel);
 
         var panel = new StackPanel { Margin = new Thickness(14) };
-        panel.Children.Add(new Label { Content = once ? "desktop-touch key locker — one-time entry (not saved)" : "desktop-touch key locker — secret entry", FontWeight = FontWeights.Bold });
+        panel.Children.Add(new Label
+        {
+            Content = keep ? "desktop-touch key locker — entry kept for this window (not saved)"
+                : once ? "desktop-touch key locker — one-time entry (not saved)" : "desktop-touch key locker — secret entry",
+            FontWeight = FontWeights.Bold,
+        });
         panel.Children.Add(new TextBlock
         {
             Text = once ? $"The assistant asks you to type a password into:  {label}" : $"Enter the secret for:  {label}",
@@ -749,7 +831,19 @@ internal static class SecureDialog
                 MaxWidth = 420,
             });
         }
+        if (keep)
+        {
+            panel.Children.Add(new TextBlock
+            {
+                Text = $"It is kept as \"{tag}\" in the locker's memory until that window closes (never written to disk). " +
+                       "Each later use asks you to confirm first.",
+                Margin = new Thickness(10, 2, 10, 4),
+                TextWrapping = TextWrapping.Wrap,
+                MaxWidth = 420,
+            });
+        }
         panel.Children.Add(pwd);
+        panel.Children.Add(DialogDeadline.NoticeBlock(deadline, saves: !once));
         panel.Children.Add(buttons);
 
         var win = new Window
@@ -764,8 +858,59 @@ internal static class SecureDialog
         };
         ok.Click += (_, _) => { result = pwd.Password; win.DialogResult = true; };
         win.Loaded += (_, _) => { win.Activate(); pwd.Focus(); };
+        var fired = DialogDeadline.Arm(win, deadline);
         var dr = win.ShowDialog();
-        return dr == true ? result : null;
+        return dr == true ? (result, false) : (null, fired());
+    }
+}
+
+/// internal #338: the secret and confirm dialogs close themselves before the server stops waiting for them
+/// (`CAPTURE_TIMEOUT_MS`, 180 s, in key-locker-host.ts). Before, a dialog left open stayed on screen after the
+/// server had given up: the reply said the request timed out and that the secret "could not be erased" (the
+/// erase was queued behind the dialog), and a password typed later went nowhere. The server sends the time to
+/// close by (`deadline`, ms since the Unix epoch, `DIALOG_CLOSE_MS` after it sent the request), because this
+/// helper serves one request at a time: a request queued behind another open window has already used part of
+/// the server's wait (review of #890). The window closes then as a cancel, says so up front, and the reply
+/// carries `timedOut`; one whose deadline passed while it was queued is never shown.
+internal static class DialogDeadline
+{
+    /// For a frame without `deadline` (an older server): the server's budget less a margin.
+    public static readonly TimeSpan After = TimeSpan.FromSeconds(170);
+
+    public static DateTimeOffset Default() => DateTimeOffset.UtcNow + After;
+
+    public static DateTimeOffset FromFrame(JsonElement root) =>
+        root.TryGetProperty("deadline", out var d) && d.ValueKind == JsonValueKind.Number && d.TryGetInt64(out var ms)
+            ? DateTimeOffset.FromUnixTimeMilliseconds(ms)
+            : Default();
+
+    public static bool Passed(DateTimeOffset closeAt) => closeAt <= DateTimeOffset.UtcNow;
+
+    /// `saves`: the window saves a secret (key_locker save, the save offer) rather than typing one.
+    public static TextBlock NoticeBlock(DateTimeOffset closeAt, bool saves)
+    {
+        var minutes = Math.Max(1, (int)Math.Ceiling((closeAt - DateTimeOffset.UtcNow).TotalMinutes));
+        return new TextBlock
+        {
+            Text = $"This window closes by itself within {minutes} minute{(minutes == 1 ? "" : "s")}. " +
+                   (saves ? "Nothing is saved then." : "Nothing is typed then."),
+            Margin = new Thickness(10, 0, 10, 8),
+            TextWrapping = TextWrapping.Wrap,
+            MaxWidth = 420,
+            Foreground = SystemColors.GrayTextBrush,
+        };
+    }
+
+    /// Close `win` at `closeAt` while it is open; the returned function says whether that happened.
+    public static Func<bool> Arm(Window win, DateTimeOffset closeAt)
+    {
+        var fired = false;
+        var wait = closeAt - DateTimeOffset.UtcNow;
+        var timer = new System.Windows.Threading.DispatcherTimer { Interval = wait > TimeSpan.Zero ? wait : TimeSpan.FromMilliseconds(1) };
+        timer.Tick += (_, _) => { timer.Stop(); fired = true; win.Close(); };
+        win.Loaded += (_, _) => timer.Start();
+        win.Closed += (_, _) => timer.Stop();
+        return () => fired;
     }
 }
 
@@ -823,11 +968,17 @@ internal static class ConsentDialog
 /// One dialog serves both backstops:
 ///   * kind="confirm" (MATCH, seed §4 state 2): "Autofill saved secret for `label`?" [Autofill]/[Type it]
 ///   * kind="offer"   (NO-MATCH, seed §4 state 1): "Save `label` for next time?" [Save]/[Not now]/[Never]
-/// Closing the window (✕ / Esc / cancel) returns the FAIL-CLOSED choice ("type_it" / "not_now") so a
+///   * kind="fill_kept" (internal #281): "Fill the password kept as `tag` into `label`?" [Fill]/[Cancel], with
+///     the assistant's reason marked as its words, and an unticked "Don't ask again for `tag` at this same
+///     prompt" box: Fill with it ticked answers "fill_always". Focus starts on [Cancel] and nothing is IsDefault, so an
+///     Enter the user was typing into the terminal when the window appeared never fills.
+/// Closing the window (✕ / Esc / cancel) returns the FAIL-CLOSED choice ("type_it" / "not_now" / "cancel") so a
 /// dismissed dialog never fills or saves. Runs on the STA UI thread (marshalled by HandlePrompt).
 internal static class PromptDialog
 {
-    public static string Prompt(string kind, string label)
+    public static string FailClosed(string kind) => kind == "confirm" ? "type_it" : kind == "fill_kept" ? "cancel" : "not_now";
+
+    public static string Prompt(string kind, string label, string note = "", string tag = "", DateTimeOffset? closeAt = null)
     {
         // Headless CI seam (the e2e verb round-trip): when the `-PromptAutoAnswer` CLI arg is set to a
         // kind-valid choice, return it WITHOUT a window so the `prompt` verb round-trips with no GUI. This is a
@@ -837,9 +988,14 @@ internal static class PromptDialog
         var auto = KeyLocker.PromptAutoAnswer;
         if (auto != null && IsValidChoice(kind, auto)) return auto;
 
+        var deadline = closeAt ?? DialogDeadline.Default();
+        // Queued past the server's wait (another locker window was open): never show it.
+        if (DialogDeadline.Passed(deadline)) return kind == "fill_kept" ? "timed_out" : FailClosed(kind);
+
         _ = Application.Current ?? new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         var confirm = kind == "confirm";
-        var failClosed = confirm ? "type_it" : "not_now";
+        var fillKept = kind == "fill_kept";
+        var failClosed = FailClosed(kind);
         var choice = failClosed; // default if the window is dismissed (✕ / Esc / the IsCancel button)
 
         // Build the buttons WITHOUT handlers first (the affirmative handlers reference `win`, created below).
@@ -852,7 +1008,26 @@ internal static class PromptDialog
             buttons.Children.Add(new Button { Content = content, Width = 110, Margin = new Thickness(4), IsDefault = isDefault, IsCancel = isCancel, Tag = value });
 
         var panel = new StackPanel { Margin = new Thickness(16), MaxWidth = 460 };
-        if (confirm)
+        CheckBox? always = null;
+        if (fillKept)
+        {
+            panel.Children.Add(new Label { Content = "Fill a kept password?", FontWeight = FontWeights.Bold, FontSize = 15 });
+            panel.Children.Add(new TextBlock { Text = $"Fill the password kept as \"{tag}\" into:  {label}", Margin = new Thickness(4, 8, 4, 4), TextWrapping = TextWrapping.Wrap });
+            if (!string.IsNullOrWhiteSpace(note))
+                panel.Children.Add(new TextBlock { Text = $"The assistant's reason (its words, it may be wrong):  {note}", Margin = new Thickness(4, 2, 4, 12), TextWrapping = TextWrapping.Wrap, FontStyle = FontStyles.Italic });
+            // "Don't ask again" (user request 2026-10-30; scope 2026-10-31: this tag only, at the same prompt). Off
+            // by default; it only changes what Fill answers. Cancel ignores it.
+            // A TextBlock, not a string: a string Content would read a '_' in the tag as an access key and hide it.
+            always = new CheckBox
+            {
+                Content = new TextBlock { Text = $"Don't ask again for \"{tag}\" at this same prompt in this terminal. A prompt with other text asks again; a fake one that copies this text is not caught.", TextWrapping = TextWrapping.Wrap },
+                Margin = new Thickness(4, 0, 4, 12),
+            };
+            panel.Children.Add(always);
+            Add("Fill", "fill");
+            Add("Cancel", "cancel", isCancel: true); // fail-closed; the tag stays kept
+        }
+        else if (confirm)
         {
             panel.Children.Add(new Label { Content = "Autofill a saved secret?", FontWeight = FontWeights.Bold, FontSize = 15 });
             panel.Children.Add(new TextBlock { Text = $"Fill the saved secret for:  {label}", Margin = new Thickness(4, 8, 4, 12), TextWrapping = TextWrapping.Wrap });
@@ -867,6 +1042,7 @@ internal static class PromptDialog
             Add("Not now", "not_now", isCancel: true); // fail-closed
             Add("Never", "never");
         }
+        panel.Children.Add(DialogDeadline.NoticeBlock(deadline, saves: kind == "offer"));
         panel.Children.Add(buttons);
 
         var win = new Window
@@ -885,14 +1061,24 @@ internal static class PromptDialog
             if (child is Button b && !b.IsCancel)
             {
                 var value = (string)b.Tag!;
-                b.Click += (_, _) => { choice = value; win.DialogResult = true; };
+                b.Click += (_, _) => { choice = value == "fill" && always?.IsChecked == true ? "fill_always" : value; win.DialogResult = true; };
             }
-        win.Loaded += (_, _) => { win.Activate(); if (buttons.Children.Count > 0 && buttons.Children[0] is Button first) first.Focus(); };
+        win.Loaded += (_, _) =>
+        {
+            win.Activate();
+            // fill_kept: start on [Cancel] (the last button), so a stray Enter declines rather than fills.
+            var start = fillKept ? buttons.Children.Count - 1 : 0;
+            if (buttons.Children.Count > 0 && buttons.Children[start] is Button first) first.Focus();
+        };
+        var fired = DialogDeadline.Arm(win, deadline);
         win.ShowDialog();
-        return choice;
+        // internal #338: a kept-tag confirm that closed itself says so ("timed_out"); an older server reads it
+        // as cancel. The other kinds keep their fail-closed choice.
+        return fired() && fillKept ? "timed_out" : choice;
     }
 
     private static bool IsValidChoice(string kind, string v) =>
         kind == "confirm" ? (v == "autofill" || v == "type_it")
+        : kind == "fill_kept" ? (v == "fill" || v == "fill_always" || v == "cancel")
                           : (v == "save" || v == "not_now" || v == "never");
 }

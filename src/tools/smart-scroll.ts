@@ -6,13 +6,17 @@ import {
   setScrollPositionCdp,
   detectStickyHeaderCdp,
   scrollVirtualListCdp,
+  resolveTabId,
 } from "../engine/cdp-bridge.js";
 import {
   getScrollAncestors,
   scrollByPercent,
   scrollElementIntoView,
 } from "../engine/uia-bridge.js";
-import { readScrollInfo, enumWindowsInZOrder, restoreAndFocusWindow } from "../engine/win32.js";
+import { readScrollInfo, enumWindowsInZOrder } from "../engine/win32.js";
+import { offDesktopFailure } from "./_off-desktop.js";
+import { bringForward } from "./_bring-forward.js";
+import { blockedByDialogFailure } from "./_blocked-by-dialog.js";
 import { logResolve, logDispatchSink } from "./_resolve-log.js";
 import {
   dHashFromRaw,
@@ -24,7 +28,7 @@ import { captureWindowRawAndHash, getCachedRaw } from "../engine/layer-buffer.js
 import { getCdpPort } from "../utils/desktop-config.js";
 import { ok } from "./_types.js";
 import type { ToolResult } from "./_types.js";
-import { failWith, failArgs } from "./_errors.js";
+import { failWith, failArgs, failCode, getSuggestsForCode } from "./_errors.js";
 import { coercedBooleanWithDefault } from "./_coerce.js";
 import { WHEEL_DELTA_PER_NOTCH } from "./_input-pipeline.js";
 
@@ -80,7 +84,7 @@ export const smartScrollSchema = {
     "Total row count in a virtualised list. Required when virtualIndex is set."
   ),
   expandHidden: coercedBooleanWithDefault(false).describe(
-    "Temporarily set overflow:hidden ancestors to overflow:auto to unlock scroll. Mutates live CSS."
+    "Scroll the target into view even inside overflow:hidden ancestors (refused by default: such content may be hidden on purpose). The page's CSS is not changed."
   ),
   hint: z.enum(["above", "below", "left", "right"]).optional().describe(
     "Scroll direction hint for binary-search (image path). Seeds lo/hi bounds to reduce attempts."
@@ -114,8 +118,13 @@ async function tryCdp(params: {
   const warnings: string[] = [];
 
   try {
-    // Ancestor walk
-    const { ancestors, warnings: ancWarn } = await getScrollAncestorsCdp(target, tabId ?? null, port, maxDepth, expandHidden);
+    // The tab is chosen once (internal #423). With no tabId each of the steps below resolved the default page tab
+    // again, so a tab brought to the front mid-call took the later steps: the layer scrolls, scrollIntoView, the
+    // sticky-header shift and the final read could run in another tab than the one whose ancestors were walked. A
+    // tab that cannot be resolved fails this path at once, for the caller to try the next strategy.
+    const tab = tabId ?? await resolveTabId(null, port);
+    // Ancestor walk. Nothing is marked: expandHidden changes no CSS (below).
+    const { ancestors, warnings: ancWarn } = await getScrollAncestorsCdp(target, tab, port, maxDepth);
     warnings.push(...ancWarn);
 
     // Overflow:hidden check
@@ -128,30 +137,26 @@ async function tryCdp(params: {
       );
     }
 
-    // Unlock hidden ancestors if requested.
-    // getScrollAncestorsCdp already marked each hidden ancestor with data-dt-hidden-ancestor,
-    // so the unlock expression needs no external data embedded — pure attribute query.
+    // expandHidden is a permission to scroll inside an overflow:hidden ancestor, not a CSS change: an
+    // overflow:hidden box is a scroll container, and scrollIntoView (below) scrolls it as it does an auto one.
+    // The page's CSS is left as it is. It used to be unlocked to overflow:auto and put back in the same call,
+    // before any scroll, so the unlock did nothing while the answer said "unlocked — call smart_scroll again to
+    // restore", and the put-back wrote overflow:hidden inline whatever the element had (internal #423). Opening it
+    // for the scroll instead was worse (/code-review): an inline overflow-y or !important came back wrong,
+    // Windows' classic scrollbars rewrapped the layout the answer was read in, and two calls in one tab undid
+    // each other's changes.
     if (expandHidden && hiddenAncestors.length > 0) {
-      const unlockExpr = `(function(){var els=document.querySelectorAll('[data-dt-hidden-ancestor]');els.forEach(function(el){el.setAttribute('data-dt-prev-overflow','hidden');el.style.overflow='auto';el.removeAttribute('data-dt-hidden-ancestor');});})()`;
-      try { await evaluateInTab(unlockExpr, tabId ?? null, port); } catch { /* ignore */ }
-      warnings.push("expandHidden: overflow:hidden unlocked — call smart_scroll again to restore");
+      // Said as the permission it is, not as a scroll done: nothing here measures whether the hidden box moved (a
+      // box of height 0 does not), and the virtual-list road does not run scrollIntoView (/code-review).
+      const names = hiddenAncestors.map((a) => `'${a.cssSelectorPath}'`).join(", ");
+      warnings.push(`expandHidden: scrolling allowed inside overflow:hidden ancestor(s) ${names}; the page's CSS is not changed`);
     }
-
-    // Restore any previously unlocked elements, and clean up stale data-dt-hidden-ancestor markers.
-    const restoreExpr = `
-(function(){
-  const old = document.querySelectorAll('[data-dt-prev-overflow]');
-  for (const el of old) { el.style.overflow = el.getAttribute('data-dt-prev-overflow') || ''; el.removeAttribute('data-dt-prev-overflow'); }
-  const marked = document.querySelectorAll('[data-dt-hidden-ancestor]');
-  for (const el of marked) { el.removeAttribute('data-dt-hidden-ancestor'); }
-})()`;
-    try { await evaluateInTab(restoreExpr, tabId ?? null, port); } catch { /* ignore */ }
 
     // Virtual list
     const virtualAncestors = ancestors.filter(a => a.isVirtualized);
     if (virtualAncestors.length > 0 && virtualIndex !== undefined && virtualTotal !== undefined) {
       const vResult = await scrollVirtualListCdp(
-        virtualAncestors[0]!.cssSelectorPath, virtualIndex, virtualTotal, tabId ?? null, port
+        virtualAncestors[0]!.cssSelectorPath, virtualIndex, virtualTotal, tab, port
       );
       warnings.push(...(vResult.warnings ?? []));
       if (!vResult.ok) {
@@ -162,7 +167,7 @@ async function tryCdp(params: {
       for (const ancestor of ancestors.filter(a => !a.isHidden)) {
         // Calculate desired scrollTop so the element ends up at `inline` position
         const targetScrollTop = Math.max(0, ancestor.scrollTop + (ancestor.scrollHeight - ancestor.clientHeight) * 0.5);
-        await setScrollPositionCdp(ancestor.cssSelectorPath, targetScrollTop, ancestor.scrollLeft, tabId ?? null, port);
+        await setScrollPositionCdp(ancestor.cssSelectorPath, targetScrollTop, ancestor.scrollLeft, tab, port);
       }
       // Final scrollIntoView.
       //
@@ -190,7 +195,7 @@ async function tryCdp(params: {
   const r = el.getBoundingClientRect();
   return { ok: true, viewportTop: Math.round(r.top), viewportBottom: Math.round(r.bottom) };
 })()`;
-      const svResult = await evaluateInTab(scrollExpr, tabId ?? null, port) as {
+      const svResult = await evaluateInTab(scrollExpr, tab, port) as {
         ok: boolean; error?: string; viewportTop?: number; viewportBottom?: number;
       };
       if (!svResult.ok) {
@@ -199,7 +204,7 @@ async function tryCdp(params: {
     }
 
     // Sticky header check
-    const headerCheck = await detectStickyHeaderCdp(target, tabId ?? null, port);
+    const headerCheck = await detectStickyHeaderCdp(target, tab, port);
     let occludedBy: { header?: boolean } | undefined;
     if (headerCheck.occluded) {
       occludedBy = { header: true };
@@ -212,32 +217,143 @@ async function tryCdp(params: {
   const scrollEl = el.parentElement;
   if (scrollEl) scrollEl.scrollTop -= ${headerHeight + 8};
 })()`;
-      try { await evaluateInTab(shiftExpr, tabId ?? null, port); } catch { /* ignore */ }
+      try { await evaluateInTab(shiftExpr, tab, port); } catch { /* ignore */ }
       warnings.push(`Sticky header occlusion detected (height ~${headerHeight}px), scrolled an extra ${headerHeight + 8}px`);
     }
 
-    // Compute final state
-    const finalStateExpr = `
-(function() {
-  const el = document.querySelector(${JSON.stringify(target)});
-  if (!el) return null;
-  const r = el.getBoundingClientRect();
-  const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
-  const vp = cy < 0 ? 'above' : cy > window.innerHeight ? 'below' : cx < 0 ? 'left' : cx > window.innerWidth ? 'right' : 'in-view';
-  const pageRatio = (window.scrollY + r.top) / (document.documentElement.scrollHeight || 1);
-  return { viewportPosition: vp, pageRatio: Math.max(0, Math.min(1, pageRatio)) };
-})()`;
-    const finalState = await evaluateInTab(finalStateExpr, tabId ?? null, port) as {
-      viewportPosition: string; pageRatio: number;
-    } | null;
-
-    // Hash verification
-    const scrolled = true;
+    // Hash verification: before the final read, so a TargetClipped answer carries the note as the success answer does.
     if (verifyWithHash) {
       // We can't easily do pre/post hash without a before-capture, so mark as assumed-true
       // when verifyWithHash is set but no pre-hash exists. The image path does full verification.
       warnings.push("verifyWithHash: pre-scroll hash not available for CDP path — scrolled:true assumed");
     }
+
+    // Compute final state
+    const finalStateExpr = `
+(async function() {
+  const sel = ${JSON.stringify(target)};
+  const el = document.querySelector(sel);
+  // No position to give when nothing matches, the target was removed, or it has no box the browser renders.
+  // checkVisibility() is the browser's answer to the last (measured): false for display:none, display:contents, an
+  // <option> drawn by its <select>, and what a closed <details> hides; true for a box of no area (an empty anchor, a
+  // line), which the observer below judges like any other.
+  const unmeasured = function(n) {
+    if (!n) return 'not-found';
+    if (!n.isConnected) return 'gone';
+    const shown = typeof n.checkVisibility === 'function' ? n.checkVisibility() : n.getClientRects().length > 0;
+    return shown ? null : 'no-box';
+  };
+  const none = function(why) { return { viewportPosition: null, pageRatio: null, clipped: false, clipCheck: why }; };
+  if (unmeasured(el)) return none(unmeasured(el));
+  // bounds: the observer's root rect when it gives one with a size (it leaves the scrollbars out; for a node detached
+  // meanwhile it is empty, measured), else the window's.
+  const at = function(r, bounds) {
+    const use = bounds && bounds.width > 0 && bounds.height > 0;
+    const w = use ? bounds.right : window.innerWidth, h = use ? bounds.bottom : window.innerHeight;
+    const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+    return cy < 0 ? 'above' : cy > h ? 'below' : cx < 0 ? 'left' : cx > w ? 'right' : 'in-view';
+  };
+  const ratio = function(r) { return Math.max(0, Math.min(1, (window.scrollY + r.top) / (document.documentElement.scrollHeight || 1))); };
+  const r = el.getBoundingClientRect();
+  const out = { viewportPosition: at(r), pageRatio: ratio(r), clipped: false, clipCheck: 'asked' };
+  // Inside the window is not yet on screen: an ancestor (overflow:clip, clip-path, contain:paint, or a box the scroll
+  // did not move far enough) can still cut the target off. The browser's own IntersectionObserver answers it: it cuts
+  // the target by each clip on its containing-block chain, and so knows what a hand walk kept missing (display:contents,
+  // the top layer, overflow-clip-margin, will-change, slots). A tall target partly shown still intersects; a row
+  // touching the box's edge with no area inside does not (isIntersecting says yes there, the ratio says 0).
+  // It answers a frame later, so the position is read again from its entry: a page that moved the target out of the
+  // window meanwhile gets that position, not clipped. A target with a box of no area is asked too: the observer gives
+  // it ratio 1 when it touches the window's visible area and 0 when it does not. Not asked: a target outside the
+  // window, or one with no position (above). A page that is not visible may not render, so
+  // it is not asked either; that and no answer within 500 ms are said in clipCheck, since in-view is then only the
+  // window's answer. The page's own IntersectionObserver is trusted, as every script here trusts the page's globals.
+  if (out.viewportPosition !== 'in-view') { out.clipCheck = 'not-needed'; return out; }
+  if (document.visibilityState !== 'visible') { out.clipCheck = 'page-not-visible'; return out; }
+  if (typeof IntersectionObserver !== 'function') { out.clipCheck = 'no-observer'; return out; }
+  return await new Promise(function(res) {
+    let timer = 0;
+    const o = new IntersectionObserver(function(es) {
+      o.disconnect();
+      const e = es[es.length - 1];
+      // No position in that frame (removed, no box), or one that left the window, or the verdict. The timer is cleared
+      // only once an answer is in hand: a throw here leaves it to answer 'no-answer' (agy).
+      // A page that re-rendered the target in that frame (a list re-mounting its rows) left the observed node
+      // detached and a new one matching: answer for the new one where it is now, unchecked for clipping.
+      if (!el.isConnected) {
+        const fresh = document.querySelector(sel);
+        if (fresh) {
+          const fu = unmeasured(fresh);
+          const fr = fresh.getBoundingClientRect();
+          clearTimeout(timer);
+          res(fu ? none(fu) : { viewportPosition: at(fr, e.rootBounds), pageRatio: ratio(fr), clipped: false, clipCheck: 'replaced' });
+          return;
+        }
+      }
+      const u = unmeasured(el);
+      const now = u ? null : at(e.boundingClientRect, e.rootBounds);
+      const answer = u ? none(u)
+        : now !== 'in-view'
+          ? { viewportPosition: now, pageRatio: ratio(e.boundingClientRect), clipped: false, clipCheck: 'moved' }
+          : { viewportPosition: now, pageRatio: ratio(e.boundingClientRect), clipped: !(e.intersectionRatio > 0), clipCheck: 'asked' };
+      clearTimeout(timer); res(answer);
+    });
+    timer = setTimeout(function() { o.disconnect(); out.clipCheck = 'no-answer'; res(out); }, 500);
+    o.observe(el);
+  });
+  // pageRatio is read when the answer is built, from that frame's rect: approximate on a page still scrolling.
+})()`;
+    // The scrolls have already run: a page that navigates during the read must not send the caller to the other roads,
+    // which would scroll again. Answer without a final state instead.
+    type FinalState = { viewportPosition: string | null; pageRatio: number | null; clipped?: boolean; clipCheck?: string };
+    const finalState = await (evaluateInTab(finalStateExpr, tab, port) as Promise<FinalState | null>).catch((err: unknown) => {
+      warnings.push(`The position after the scroll was not read: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    });
+    const notChecked: Record<string, string> = {
+      "page-not-visible": "the page is not visible, so whether an ancestor clips it was not checked",
+      "no-observer": "the page has no IntersectionObserver, so whether an ancestor clips it was not checked",
+      "no-answer": "the browser did not answer within 500 ms whether an ancestor clips it",
+      "not-found": "no element matches the target selector after the scroll",
+      "gone": "the target was removed from the page",
+      "no-box": "the browser renders no box for the target (for example display:none, display:contents, an <option> inside a <select>, or content a closed <details> or hidden=until-found hides)",
+      "replaced": "the page replaced the target with a new element during the read, and the new one was not checked for clipping",
+    };
+    const why = finalState?.clipCheck !== undefined ? notChecked[finalState.clipCheck] : undefined;
+    if (why) {
+      const vp = finalState?.viewportPosition;
+      warnings.push(vp === null || vp === undefined
+        ? `viewportPosition is null: ${why}`
+        : vp === "in-view"
+          ? `viewportPosition says only that the target was inside the window: ${why}`
+          : `viewportPosition is '${vp}': ${why}`);
+    }
+    const ancestorsOut = ancestors.map(a => ({
+      selector: a.cssSelectorPath,
+      overflowY: a.overflowY,
+      isVirtualized: a.isVirtualized,
+      scrollTop: a.scrollTop,
+      scrollHeight: a.scrollHeight,
+    }));
+    if (finalState?.clipped) {
+      return failCode(
+        "TargetClipped",
+        occludedBy
+          // The tool's own sticky-header shift ran first, and can be what moved the target out of its box.
+          ? "The target is inside the window, but an ancestor cuts it off, so none of it is on screen. This tool shifted the target's parent for a sticky header first (see warnings), which may be what cut it off."
+          : "The target is inside the window, but an ancestor cuts it off, so none of it is on screen.",
+        {
+          suggest: getSuggestsForCode("TargetClipped"),
+          // The scrolls already ran: say so, with what the success answer carries (ancestors as walked before the scroll).
+          context: {
+            target, path: "cdp", scrolled: true, viewportPosition: finalState.viewportPosition,
+            pageRatio: finalState.pageRatio, ancestors: ancestorsOut,
+            ...(occludedBy && { occludedBy }), ...(warnings.length > 0 && { warnings }),
+          },
+        },
+      );
+    }
+
+    const scrolled = true;
 
     return ok({
       ok: true,
@@ -245,13 +361,7 @@ async function tryCdp(params: {
       attempts: 1,
       pageRatio: finalState?.pageRatio ?? null,
       scrolled,
-      ancestors: ancestors.map(a => ({
-        selector: a.cssSelectorPath,
-        overflowY: a.overflowY,
-        isVirtualized: a.isVirtualized,
-        scrollTop: a.scrollTop,
-        scrollHeight: a.scrollHeight,
-      })),
+      ancestors: ancestorsOut,
       viewportPosition: finalState?.viewportPosition ?? null,
       ...(occludedBy && { occludedBy }),
       ...(warnings.length > 0 && { warnings }),
@@ -368,9 +478,15 @@ async function tryImage(params: {
     return failWith(`Window not found: "${windowTitle}"`, "scroll(action='smart')", { windowTitle });
   }
 
-  // Focus the window before sending scroll input
-  try { restoreAndFocusWindow(win.hwnd); } catch { /* best effort */ }
-  await new Promise(r => setTimeout(r, 80));
+  // Focus the window before sending scroll input, through the shared bring-forward (gate 2 on #957):
+  // a window on another virtual desktop is not brought forward (it would switch the user's desktop,
+  // internal #382 / #221), nor one its own dialog has disabled (it took the dialog's focus, #381).
+  // A window Windows did not bring to the front is scrolled as before (best effort).
+  const brought = await bringForward(win.hwnd, { force: false, named: windowTitle, settleMs: 80 });
+  if (brought.offDesktop) return offDesktopFailure("scroll(action='smart')", brought.offDesktop);
+  if (brought.blockedByDialog) {
+    return blockedByDialogFailure("scroll(action='smart')", brought.blockedByDialog, { extra: { strategy: "image" } });
+  }
 
   // Get initial scroll position
   const scrollInfo = readScrollInfo(win.hwnd, "vertical");

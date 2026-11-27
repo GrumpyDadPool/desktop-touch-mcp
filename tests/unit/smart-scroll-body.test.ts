@@ -35,6 +35,8 @@ vi.mock("../../src/engine/cdp-bridge.js", () => ({
   detectStickyHeaderCdp: detectStickyHeaderCdpMock,
   setScrollPositionCdp: setScrollPositionCdpMock,
   scrollVirtualListCdp: scrollVirtualListCdpMock,
+  // The Chrome path resolves its tab once before the steps (internal #423); no browser runs here.
+  resolveTabId: vi.fn(async (tabId: string | null) => tabId ?? "TAB-1"),
 }));
 
 // smart-scroll imports several engine modules that the CDP-strategy code path
@@ -44,7 +46,11 @@ vi.mock("../../src/engine/uia-bridge.js", () => ({
   scrollByPercent: vi.fn(),
   scrollElementIntoView: vi.fn(),
 }));
-vi.mock("../../src/engine/win32.js", () => ({
+// The rest of win32.js kept as is: smart-scroll's imports reach constants such as VK_CONTROL (bg-input.ts via
+// _blocked-by-dialog.ts), and a mock without them stopped this file from loading at all, on Windows and mac
+// alike, so none of its cells ran (found on #1047).
+vi.mock("../../src/engine/win32.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../src/engine/win32.js")>()),
   readScrollInfo: vi.fn(),
   enumWindowsInZOrder: vi.fn().mockReturnValue([]),
   restoreAndFocusWindow: vi.fn(),
@@ -95,8 +101,8 @@ describe("smart-scroll target='body' — ADR-018 Phase 3 / §5 R3 fix", () => {
     getScrollAncestorsCdpMock.mockResolvedValue({ ancestors: [], warnings: [] });
     detectStickyHeaderCdpMock.mockResolvedValue({ occluded: false });
 
-    // The CDP path issues 4 evaluateInTab calls (restore, scrollExpr,
-    // finalState) when ancestors is empty + expandHidden is false. The mock
+    // The CDP path issues 2 evaluateInTab calls (scrollExpr, finalState) when
+    // ancestors is empty; the sticky-header check has its own mock. The mock
     // returns a benign shape for each — the test asserts on the expression
     // *sent*, not on what comes back.
     evaluateInTabMock.mockImplementation((expr: string) => {

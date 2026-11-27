@@ -1,10 +1,11 @@
 // ADR-014 v2 R3 L3 §6 / L4 §2 — KeyLockerManager + the first-run consent gate.
 // Plan: desktop-touch-mcp-internal:docs/adr-014-v2-r3-l4-tool-surface-plan.md §2
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { KeyLockerHost } from "../../src/engine/key-locker-host.js";
+import { aliasExists } from "../../src/utils/path-exists.js";
 import {
   KeyLockerClosedError,
   KeyLockerConsentRequiredError,
@@ -380,3 +381,150 @@ describe("KeyLockerManager — W-3 tracker/watch ownership + Win32 snapshot adap
     expect(mgr.tracker.get("pane-1")).toEqual({ execHost: "localhost", isRemote: false });
   });
 });
+
+describe("KeyLockerManager.disposeIfIdle — kept fill_once tags hold the helper (internal #281)", () => {
+  /** A manager whose host reports `alive` (the pipe still open) as the test says. */
+  class AliveHostManager extends KeyLockerManager {
+    alive = true;
+    disposed = 0;
+    readonly fakeHost = {
+      get alive(): boolean { return mgrAlive(); },
+      dispose: async () => { this.disposed++; },
+    } as unknown as KeyLockerHost;
+    protected override startHost(): Promise<KeyLockerHost> { return Promise.resolve(this.fakeHost); }
+  }
+  let current: AliveHostManager | null = null;
+  const mgrAlive = (): boolean => current?.alive ?? false;
+
+  async function started(clock: { t: number }): Promise<AliveHostManager> {
+    const d = freshDir();
+    writeConsent(d, { version: 1, acceptedAt: "2026-07-06T00:00:00.000Z" });
+    const mgr = new AliveHostManager({ storeDir: d, now: () => clock.t });
+    current = mgr;
+    await mgr.withHost(async () => "x");
+    return mgr;
+  }
+
+  it("never idle-disposes a LIVE helper while kept tags exist; disposes once they are gone", async () => {
+    const clock = { t: 1_000 };
+    const mgr = await started(clock);
+    let tags = true;
+    mgr.setIdleKeepAlive(() => tags);
+    clock.t += 1_000_000;
+    expect(await mgr.disposeIfIdle(5_000)).toBe(false);
+    expect(mgr.disposed).toBe(0);
+    expect(mgr.liveHost()).toBe(mgr.fakeHost);
+    tags = false;
+    expect(await mgr.disposeIfIdle(5_000)).toBe(true);
+    expect(mgr.disposed).toBe(1);
+    expect(mgr.liveHost()).toBeNull();
+  });
+
+  it("a DEAD helper is disposed as before even if the map still says tags exist (its memory is gone)", async () => {
+    const clock = { t: 1_000 };
+    const mgr = await started(clock);
+    mgr.setIdleKeepAlive(() => true);
+    mgr.alive = false; // the pipe closed underneath
+    expect(mgr.liveHost()).toBeNull();
+    clock.t += 1_000_000;
+    expect(await mgr.disposeIfIdle(5_000)).toBe(true);
+  });
+
+  it("the keep-alive can be removed (server shutdown)", async () => {
+    const clock = { t: 1_000 };
+    const mgr = await started(clock);
+    mgr.setIdleKeepAlive(() => true);
+    mgr.setIdleKeepAlive(null);
+    clock.t += 1_000_000;
+    expect(await mgr.disposeIfIdle(5_000)).toBe(true);
+  });
+});
+
+describe("aliasExists (the wt.exe app-execution alias check)", () => {
+  it("launchWtPane checks wt.exe with it, not existsSync (the defect PR #887 fixed)", () => {
+    const src = readFileSync(join(__dirname, "../../src/engine/key-locker/key-locker-manager.ts"), "utf8");
+    expect(src).toMatch(/if \(!aliasExists\(wtExe\)\)/);
+    expect(src).not.toMatch(/existsSync\(/);
+  });
+
+  it("is true for a link whose target cannot be followed, where existsSync is false", (ctx) => {
+    // An AppExecLink under WindowsApps behaves this way on Node 24: lstat reads it, existsSync says false.
+    const dir = mkdtempSync(join(tmpdir(), "dt-alias-"));
+    try {
+      const link = join(dir, "wt.exe");
+      try {
+        symlinkSync(join(dir, "no-such-target.exe"), link);
+      } catch (err) {
+        // Windows without Developer Mode cannot make a symlink (EPERM). It runs on macOS / Linux; no CI leg
+        // runs this file, so it guards local runs only.
+        if ((err as NodeJS.ErrnoException).code === "EPERM") return ctx.skip();
+        throw err;
+      }
+      expect(existsSync(link)).toBe(false);
+      expect(aliasExists(link)).toBe(true);
+      writeFileSync(join(dir, "plain.exe"), "");
+      expect(aliasExists(join(dir, "plain.exe"))).toBe(true);
+      expect(aliasExists(join(dir, "missing.exe"))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// internal #329 (win2, PR #883 K7 and main 328124df): after key-locker.exe was killed, every later fill_once
+// answered "locker disposed" until the server restarted. A dead helper is dropped and the next one started.
+describe("KeyLockerManager — a helper that died on its own is replaced (internal #329)", () => {
+  class RestartingManager extends KeyLockerManager {
+    starts = 0;
+    disposed = 0;
+    hosts: Array<{ alive: boolean }> = [];
+    protected override startHost(): Promise<KeyLockerHost> {
+      this.starts++;
+      const h = { alive: true, dispose: async () => { this.disposed++; } };
+      this.hosts.push(h);
+      return Promise.resolve(h as unknown as KeyLockerHost);
+    }
+  }
+  it("the next op starts a new helper instead of using the dead one", async () => {
+    const d = freshDir();
+    writeConsent(d, { version: 1, acceptedAt: "2026-07-06T00:00:00.000Z" });
+    const mgr = new RestartingManager({ storeDir: d });
+    const first = await mgr.withHost(async (h) => h);
+    expect(mgr.starts).toBe(1);
+    mgr.hosts[0]!.alive = false; // killed underneath (the pipe closed)
+    const second = await mgr.withHost(async (h) => h);
+    expect(mgr.starts).toBe(2);
+    expect(second).not.toBe(first);
+    // The dead host ended its own process when its pipe closed; the manager only drops it.
+    expect(mgr.disposed).toBe(0);
+  });
+  it("a helper that stops again within the cooldown is not respawned at once (gate 2 on #959)", async () => {
+    const d = freshDir();
+    writeConsent(d, { version: 1, acceptedAt: "2026-07-06T00:00:00.000Z" });
+    const clock = { t: 1_000_000 };
+    const mgr = new RestartingManager({ storeDir: d, now: () => clock.t });
+    await mgr.withHost(async () => "x");
+    mgr.hosts[0]!.alive = false;
+    await mgr.withHost(async () => "y"); // the first death: respawned
+    expect(mgr.starts).toBe(2);
+    clock.t += 5_000;
+    mgr.hosts[1]!.alive = false; // dies again soon after
+    await expect(mgr.withHost(async () => "z")).rejects.toMatchObject({ code: "KeyLockerPipeUnavailable" });
+    expect(mgr.starts).toBe(2);
+    clock.t += 1_000; // a retry inside the cooldown is refused too, not started (agy on #959)
+    await expect(mgr.withHost(async () => "z2")).rejects.toMatchObject({ code: "KeyLockerPipeUnavailable" });
+    expect(mgr.starts).toBe(2);
+    clock.t += 30_000; // after the cooldown
+    await mgr.withHost(async () => "w");
+    expect(mgr.starts).toBe(3);
+  });
+  it("a live helper is reused (control)", async () => {
+    const d = freshDir();
+    writeConsent(d, { version: 1, acceptedAt: "2026-07-06T00:00:00.000Z" });
+    const mgr = new RestartingManager({ storeDir: d });
+    await mgr.withHost(async () => "x");
+    await mgr.withHost(async () => "y");
+    expect(mgr.starts).toBe(1);
+  });
+});
+

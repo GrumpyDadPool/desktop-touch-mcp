@@ -48,6 +48,12 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # PR codex on #940: release.yml's PowerShell runs only on a tag, and a parse error there (a
+      # `$LASTEXITCODE:` read as a scope) would have surfaced only when the release was cut. Every
+      # PowerShell block in the workflows is parsed here, on every PR.
+      - name: Parse the workflows' PowerShell blocks
+        run: npm run check:workflow-pwsh
+
       - name: Lint
         run: npm run lint
 
@@ -158,6 +164,11 @@ jobs:
         # function, so it runs anywhere; without this step no CI job compiles the test at all.
         run: cargo test -p desktop-touch-engine --lib uia::actions
 
+      - name: Rust unit tests (UIA scroll predicates)
+        # internal #407 — the DevTools front-end URL test that the ScrollPattern search passes over, and the wheel
+        # step. Pure functions; without this step no CI job runs them.
+        run: cargo test -p desktop-touch-engine --lib uia::scroll
+
       - name: Build native addon (Rust → .node, debug profile for CI speed)
         run: npm run build:rs:debug
 
@@ -254,6 +265,16 @@ jobs:
 
       - name: macOS unit cells, and the launcher's cells on macOS (it picks and extracts the macOS zip here)
         run: npx vitest run --project=unit tests/unit/mac-*.test.ts tests/unit/launcher-*.test.ts
+
+      # internal #359: the tool-description length caps ran in no CI job, and #915 went 648 characters
+      # over the `scroll` cap with CI green. The file reads the tool sources as strings, so any runner
+      # that already runs vitest will do; this is the one that does.
+      - name: Tool description caps (all tools, read from source)
+        run: npx vitest run --project=unit tests/unit/tool-descriptions.test.ts
+
+      # internal #348: the release zips ship release/package-lock.json; it must pin what the root runs.
+      - name: Release lock matches the root lock
+        run: npx vitest run --project=unit tests/unit/release-lock-matches-the-root.test.ts
 
       - name: Smoke — the macOS server over MCP
         run: node scripts/smoke-macos.mjs

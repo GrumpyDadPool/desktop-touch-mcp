@@ -31,8 +31,13 @@ vi.mock(import("../../src/engine/win32.js"), async (importOriginal) => {
 });
 
 vi.mock("../../src/engine/bg-input.js", () => ({
+  // internal #340
+  ctrlCNotAlone: (t: string) => t.includes("\u0003") && t !== "\u0003",
+  CTRL_C_ALONE_HINT: "send U+0003 alone",
   canInjectViaPostMessage: vi.fn(() => ({ supported: true })),
   postCharsToHwnd: vi.fn((_hwnd: unknown, chunk: string) => ({ sent: chunk.length, full: true })),
+  // internal #334: by default the console-input helper cannot start, so a send goes out as WM_CHAR.
+  writeConsoleInputViaHelper: vi.fn(() => null),
   postEnterToHwnd: vi.fn(),
   isBgAutoEnabled: vi.fn(() => false),
   injectViaForegroundFlash: vi.fn(),
@@ -48,9 +53,12 @@ vi.mock("../../src/engine/ocr-bridge.js", () => ({
   recognizeWindow: vi.fn(),
   ocrWordsToLines: vi.fn(),
   detectOcrLanguage: () => "en",
+  ocrLanguageUsed: () => undefined,
+  ocrLanguageWarning: () => null,
 }));
 
 vi.mock("../../src/engine/identity-tracker.js", () => ({
+  handleObservationKey: (hwnd: bigint) => `hwnd:${hwnd}`,
   observeTarget: vi.fn(() => ({ identity: {}, invalidatedBy: null, previousTarget: null })),
   buildCacheStateHints: vi.fn(() => ({})),
   toTargetHints: vi.fn(() => ({})),
@@ -74,7 +82,7 @@ vi.mock("../../src/tools/_focus.js", () => ({
   detectFocusLoss: vi.fn(() => Promise.resolve(undefined)),
 }));
 
-import { terminalSendHandler, shouldUseConsolePasteForSend } from "../../src/tools/terminal.js";
+import { terminalSendHandler, shouldUseConsolePasteForSend, chunkWholeLineBreaks } from "../../src/tools/terminal.js";
 import * as win32 from "../../src/engine/win32.js";
 import * as bgInput from "../../src/engine/bg-input.js";
 import * as uia from "../../src/engine/uia-bridge.js";
@@ -123,6 +131,19 @@ beforeEach(() => {
   mockPaste.mockResolvedValue({ ok: true });
   mockChars.mockImplementation((_hwnd: unknown, chunk: string) => ({ sent: chunk.length, full: true }));
   mockBaseline.mockResolvedValue("user@host:~$ "); // non-secret prompt
+});
+
+// internal #325 — to a console each line break is one Enter key event, so the two halves of a CRLF split
+// across chunks would be two Enters.
+describe("chunkWholeLineBreaks", () => {
+  it("cuts at the size, but carries a CRLF whole into the chunk where its CR falls", () => {
+    expect(chunkWholeLineBreaks("ab\r\ncd", 3)).toEqual(["ab\r\n", "cd"]);
+    expect(chunkWholeLineBreaks("abcdef", 3)).toEqual(["abc", "def"]);
+    expect(chunkWholeLineBreaks("ab\n\ncd", 3)).toEqual(["ab\n", "\ncd"]);
+    expect(chunkWholeLineBreaks("a\r\r\nb", 2)).toEqual(["a\r", "\r\n", "b"]);
+    expect(chunkWholeLineBreaks("", 3)).toEqual([]);
+    expect(chunkWholeLineBreaks("x\r\n".repeat(50), 100).join("")).toBe("x\r\n".repeat(50));
+  });
 });
 
 describe("shouldUseConsolePasteForSend (pure §3.1 matrix)", () => {
@@ -237,5 +258,72 @@ describe("terminalSendHandler — conhost console-paste routing", () => {
         expect.stringContaining("clipboard restore skipped"),
       ]),
     );
+  });
+});
+
+// internal #334: a classic console takes background text as key presses from bin/console-input.exe.
+describe("method:'background' through the console-input helper (internal #334)", () => {
+  const mockHelper = vi.mocked(bgInput.writeConsoleInputViaHelper);
+  beforeEach(() => { mockHelper.mockReset(); mockHelper.mockReturnValue(null); });
+
+  it("one helper run for the whole send with its Enter; no WM_CHAR, no screen read-back, channel console_input", async () => {
+    mockHelper.mockImplementation((_h: unknown, text: string) => ({ sent: text.length, full: true }));
+    // A screen that never shows the input (a reader that is busy) would fail the read-back.
+    mockBaseline.mockResolvedValue("PS C:\\> ");
+    const input = "a".repeat(250);
+    const r = parseResult(await terminalSendHandler({ ...baseArgs, method: "background", input }));
+    expect(r.ok).toBe(true);
+    expect(r.pressedEnter).toBe(true);
+    expect(r.channel).toBe("console_input");
+    expect(mockHelper.mock.calls.map(([, t]) => t)).toEqual([`${input}\r`]);
+    expect(mockChars).not.toHaveBeenCalled();
+    expect(vi.mocked(bgInput.postEnterToHwnd)).not.toHaveBeenCalled();
+    expect(mockBaseline).toHaveBeenCalledTimes(1); // the baseline only, no read-back
+  });
+
+  it("a run not fully confirmed fails BackgroundInputIncomplete and sends nothing more", async () => {
+    mockHelper.mockReturnValue({ sent: 0, full: false });
+    const r = parseResult(await terminalSendHandler({ ...baseArgs, method: "background", input: "rm -rf build" }));
+    expect(r.ok).toBe(false);
+    expect(r.code ?? r.error).toMatch(/BackgroundInputIncomplete/);
+    expect(mockChars).not.toHaveBeenCalled();
+    expect(vi.mocked(bgInput.postEnterToHwnd)).not.toHaveBeenCalled();
+  });
+
+  it("a helper that cannot start: chunked WM_CHAR that never tries the helper again, and the Enter key post", async () => {
+    mockHelper.mockReturnValue(null);
+    mockBaseline.mockResolvedValue(null);
+    const r = parseResult(await terminalSendHandler({ ...baseArgs, method: "background", input: "c".repeat(250) }));
+    expect(r.channel).toBe("wm_char");
+    expect(mockHelper).toHaveBeenCalledTimes(1);
+    expect(mockChars.mock.calls.map(([, t, o]) => [(t as string).length, o])).toEqual([
+      [100, { wmCharOnly: true }], [100, { wmCharOnly: true }], [50, { wmCharOnly: true }],
+    ]);
+    expect(vi.mocked(bgInput.postEnterToHwnd)).toHaveBeenCalledTimes(1);
+  });
+});
+
+// internal #340: PowerShell drops input that arrives together with a Ctrl+C.
+describe("method:'background' and U+0003 (internal #340)", () => {
+  const mockHelper = vi.mocked(bgInput.writeConsoleInputViaHelper);
+  beforeEach(() => {
+    mockHelper.mockReset();
+    mockHelper.mockImplementation((_h: unknown, text: string) => ({ sent: text.length, full: true }));
+    mockBaseline.mockResolvedValue(null);
+  });
+
+  it("refuses text after U+0003 in the same send, and sends nothing", async () => {
+    const r = parseResult(await terminalSendHandler({ ...baseArgs, method: "background", input: "\u0003echo AFTER" }));
+    expect(r.ok).toBe(false);
+    expect(r.code).toBe("InvalidArgs");
+    expect(mockHelper).not.toHaveBeenCalled();
+    expect(mockChars).not.toHaveBeenCalled();
+  });
+
+  it("a U+0003 on its own goes without the Enter pressEnter would add", async () => {
+    const r = parseResult(await terminalSendHandler({ ...baseArgs, method: "background", input: "\u0003" }));
+    expect(r.ok).toBe(true);
+    expect(r.pressedEnter).toBe(false);
+    expect(mockHelper.mock.calls.map(([, t]) => t)).toEqual(["\u0003"]);
   });
 });

@@ -4,6 +4,7 @@
  * management actions (list / status / set_policy), save/forget through a faked capture/delete, and the
  * no-secret-in-output invariant.
  */
+import { fillAbortedHint } from "../../src/tools/key-locker-tool.js";
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { STUB_TOOL_CATALOG } from "../../src/stub-tool-catalog.js";
 import { tmpdir } from "node:os";
@@ -12,7 +13,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { KeyLockerHost } from "../../src/engine/key-locker-host.js";
 import { KeyLockerManager } from "../../src/engine/key-locker/key-locker-manager.js";
 import { BindingStore } from "../../src/engine/key-locker/binding-store.js";
-import { keyLockerHandler, __setKeyLockerManagerForTest, __setSshExecForTest } from "../../src/tools/key-locker-tool.js";
+import { keyLockerHandler, keptReply, __setKeyLockerManagerForTest, __setSshExecForTest } from "../../src/tools/key-locker-tool.js";
 import type { KeyLockerArgs } from "../../src/tools/key-locker-tool.js";
 import type { ExecFn } from "../../src/engine/key-locker/ssh-resolve.js";
 
@@ -20,7 +21,7 @@ import type { ExecFn } from "../../src/engine/key-locker/ssh-resolve.js";
 class FakeManager extends KeyLockerManager {
   captureCalls: string[] = [];
   deleteCalls: string[] = [];
-  captureReturn = { captured: true, rt: true };
+  captureReturn: { captured: boolean; rt: boolean; timedOut?: true } = { captured: true, rt: true };
   acceptOnConsent = false;
   constructor(private readonly dir: string) {
     super({ storeDir: dir });
@@ -134,6 +135,14 @@ describe("key_locker — save (non-ssh, faked capture)", () => {
     mgr.captureReturn = { captured: false, rt: false };
     const r = await call({ action: "save", uri: "sudo://host/root" });
     expect(r).toMatchObject({ captured: false });
+    expect(BindingStore.load(dir).list()).toHaveLength(0);
+  });
+  it("a window that closed itself says so, and writes no binding (internal #338)", async () => {
+    mgr.acceptOnConsent = true;
+    mgr.captureReturn = { captured: false, rt: false, timedOut: true };
+    const r = await call({ action: "save", uri: "sudo://host/root" });
+    expect(r).toMatchObject({ captured: false, timedOut: true });
+    expect(String(r.hint)).toMatch(/closed itself/);
     expect(BindingStore.load(dir).list()).toHaveLength(0);
   });
   it("a malformed URI is a typed reject", async () => {
@@ -324,3 +333,67 @@ describe("the shipped promise says what it covers", () => {
     ).not.toContain("means the field itself had nothing");
   });
 });
+
+describe("key_locker — kept fill_once tags (internal #281)", () => {
+  it("list reports paneTags (names only) beside the bindings — empty without a live wiring", async () => {
+    acceptConsent();
+    const r = await call({ action: "list" });
+    expect(r.paneTags).toEqual({});
+    expect(r.paneTagsNoConfirm).toEqual({});
+  });
+
+  it("forget_tag needs consent, then the live wiring", async () => {
+    const r = await call({ action: "forget_tag", paneId: "wt:1:2", tag: "jump" });
+    expect(r.code).toBe("KeyLockerConsentRequired");
+    acceptConsent();
+    const r2 = await call({ action: "forget_tag", paneId: "wt:1:2", tag: "jump" });
+    expect(r2.code).toBe("KeyLockerDisabled");
+  });
+
+  it.each(["", "a b", "x".repeat(33), "jump/2", "‮jump"])("a malformed tag %j is rejected by the schema", async (tag) => {
+    acceptConsent();
+    for (const args of [
+      { action: "fill_once", paneId: "wt:1:2", reason: "r", tag },
+      { action: "forget_tag", paneId: "wt:1:2", tag },
+    ]) {
+      const r = await call(args as KeyLockerArgs);
+      expect(r.ok).toBe(false);
+      expect(r.code).not.toBe("KeyLockerDisabled"); // refused before any handler ran
+    }
+  });
+
+  it("a tagged reply says whether the tag is still kept, and leaves it out when the pane was never taken (codex on #883)", () => {
+    expect(keptReply(undefined, { kind: "filled", verified: true })).toEqual({});
+    expect(keptReply("jump", { kind: "declined", reason: "not_at_prompt", kept: true })).toEqual({ tag: "jump", tagKept: true });
+    expect(keptReply("jump", { kind: "filled", verified: true, kept: true, always: true }))
+      .toEqual({ tag: "jump", tagKept: true, tagAlways: true });
+    // `always` without `kept` (the tag went away) is never reported.
+    expect(keptReply("jump", { kind: "filled", verified: true, always: true })).toEqual({ tag: "jump", tagKept: false });
+    expect(keptReply("jump", { kind: "declined", reason: "not_at_prompt" })).toEqual({ tag: "jump", tagKept: false });
+    expect(keptReply("jump", { kind: "cancelled", kept: true })).toEqual({ tag: "jump", tagKept: true });
+    expect(keptReply("jump", { kind: "declined", reason: "busy" })).toEqual({ tag: "jump" });
+    expect(keptReply("jump", { kind: "declined", reason: "not_anchored" })).toEqual({ tag: "jump" });
+  });
+});
+
+// internal #330 / #329: a fill_aborted reply's hint names what happened, not "the pane changed".
+describe("fill_once fill_aborted hints", () => {
+  it("a dialog left open too long says so (internal #330)", () => {
+    expect(fillAbortedHint("fill_once_error:request 'capture' timed out")).toMatch(/open longer than this server waits/);
+  });
+  it("a helper that stopped says to read the pane first, and that a new one starts (internal #329)", () => {
+    expect(fillAbortedHint("fill_once_error:locker disposed")).toMatch(/Read the terminal before sending anything/);
+    expect(fillAbortedHint("fill_once_error:pipe closed")).toMatch(/A new helper starts/);
+  });
+  it("an inject that timed out is not told nothing was typed (gate 2 on #959)", () => {
+    const h = fillAbortedHint("fill_once_error:request 'inject' timed out");
+    expect(h).not.toMatch(/open longer than this server waits/);
+    expect(h).not.toMatch(/nothing was typed/i);
+    expect(h).toMatch(/read the terminal before sending anything/);
+  });
+  it("a locker refusal keeps the refused-write hint (control)", () => {
+    expect(fillAbortedHint("NoInjectorForBinding")).toMatch(/pane changed or could not be verified/);
+    expect(fillAbortedHint("echo_on")).toMatch(/showing what is typed/);
+  });
+});
+

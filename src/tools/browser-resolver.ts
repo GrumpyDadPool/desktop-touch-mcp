@@ -15,8 +15,15 @@
  * Plan: desktop-touch-mcp-internal:docs/adr-023-phase-1-resolver-plan.md S1/S7.
  */
 
-import { evaluateInTab, getPageZoom, resolveTabId, viewportOriginJs } from "../engine/cdp-bridge.js";
-import { ELEMENT_NAME_JS } from "./_element-name-js.js";
+import { randomUUID } from "node:crypto";
+import { AX_MARK_ATTR, AX_MARK_CAP, clearAxMarks, evaluateInTab, getPageZoom, markAxMatches, resolveTabId, viewportOriginJs } from "../engine/cdp-bridge.js";
+import { ELEMENT_NAME_JS, SAFE_DOM_JS } from "./_element-name-js.js";
+import { SCOPE_ROOTS_JS } from "./_scope-roots-js.js";
+import { UNIQUE_SELECTOR_JS } from "./_unique-selector-js.js";
+import { jsLiteral } from "../utils/js-literal.js";
+import { SELECT_PICK_JS } from "./_select-pick-js.js";
+import { FILL_KIND_JS } from "./_fill-kind-js.js";
+import { pressLandingRuleJs } from "./press-landing.js";
 
 export interface CandidateCollectionArgs {
   by: "text" | "regex" | "role" | "ariaLabel" | "selector";
@@ -27,6 +34,11 @@ export interface CandidateCollectionArgs {
   visibleOnly: boolean;
   inViewportOnly: boolean;
   caseSensitive: boolean;
+  /**
+   * internal #420 — the nonce of the accessibility tree's marks (`markAxMatches`): when set, the candidates are the
+   * elements the tree matched for by:'role' / by:'ariaLabel', not a DOM reading of roles and names.
+   */
+  axMark?: string;
 }
 
 /** Args for the action-target fact gatherer (browser_click/fill by-axis, §2.bis). */
@@ -47,14 +59,16 @@ export interface ActionFactsArgs {
    * actionable target, not the matched leaf.
    */
   role?: string;
+  /** internal #420 — see `CandidateCollectionArgs.axMark` */
+  axMark?: string;
   /** The tab's page zoom (`getPageZoom`, internal #311); 1 when omitted. */
   pageZoom?: number;
   /**
    * ADR-023 Phase 2b: when true, the gather ALSO embeds page-level `ModalFacts`
    * (for `detectModal`) + a per-candidate `occludedByDialogIndex` (which modal
    * dialog/backdrop, if any, occludes the candidate). Set only for `action:'click'`
-   * (the modal-blocking preflight); `action:'fill'` leaves it off so the fill
-   * gather stays bit-equal with the Phase 1 snapshot.
+   * (the modal-blocking preflight); `action:'fill'` leaves it off. (Both gathers now
+   * also carry the press rule from press-landing.ts for `reachedViaLabel`, #1018.)
    */
   includeModal?: boolean;
 }
@@ -75,12 +89,14 @@ export interface ActionFactsArgs {
  * purpose — an element's name, and which values never leave the page, come from
  * `_element-name-js.ts` — and the snapshots were updated with it.
  */
-function candidateMatchingBodyJs(args: CandidateCollectionArgs): string {
-  const { by, pattern, scope, maxResults, offset, visibleOnly, inViewportOnly, caseSensitive } = args;
+function candidateMatchingBodyJs(args: CandidateCollectionArgs & { axAlone?: boolean }): string {
+  const { by, pattern, scope, maxResults, offset, visibleOnly, inViewportOnly, caseSensitive, axMark, axAlone } = args;
   return `
 (function() {
-  const root = ${scope ? `document.querySelector(${JSON.stringify(scope)})` : "document"};
-  if (!root) return { __error: "ScopeNotFound" };
+${SCOPE_ROOTS_JS}
+  // Every element the scope matches, not only the first (internal #420, win2 on #1022: "#s1, #s2" searched #s1 alone).
+  const roots = __scopeRoots(${scope ? jsLiteral(scope) : "null"});
+  if (roots.length === 0) return { __error: "ScopeNotFound" };
 
   const by = ${JSON.stringify(by)};
   const pat = ${JSON.stringify(pattern)};
@@ -89,10 +105,41 @@ function candidateMatchingBodyJs(args: CandidateCollectionArgs): string {
   const viewportOnly = ${JSON.stringify(inViewportOnly)};
   const maxN = ${JSON.stringify(maxResults + offset)};
   const offN = ${JSON.stringify(offset)};
+  const axMark = ${JSON.stringify(axMark ?? null)};
+  const axAlone = ${JSON.stringify(axAlone === true)};
 
+  // internal #420 — the element the accessibility tree matched, and its score and whether its role is a control.
+  function axOf(el) {
+    if (axMark === null) return null;
+    // The attribute holds one token per call ("<nonce>:<score>:<c>:<role>"), space-separated.
+    const toks = (el.getAttribute('${AX_MARK_ATTR}') || '').split(' ');
+    for (let i = 0; i < toks.length; i++) {
+      const v = toks[i].split(':');
+      if (v[0] === axMark) return { score: parseFloat(v[1]) || 0.7, control: v[2] === 'c', role: v[3] || '' };
+    }
+    return null;
+  }
   function isVisible(el) {
     const s = window.getComputedStyle(el);
-    if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
+    if (s.display === 'none' || s.visibility === 'hidden') return false;
+    // A checkbox, radio or select the tree exposes is one a page may draw another way: iCheck's opacity: 0 input under
+    // its skin, a select a widget replaces (Choices), a 0x0 radio whose <label> is the button (MkDocs' palette
+    // toggle). It is seen when it has a box of its own or a shown label; the landing read then finds where a person
+    // presses it (the skin, the label, the widget). Any other element at opacity 0 or with no box is hidden: a
+    // honeypot text field, collapsed radios with no label (/code-review and the deep check on #1008).
+    const ax = axOf(el);
+    if (ax && ax.control && ((el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) || el.tagName === 'SELECT')) {
+      const rb = el.getBoundingClientRect();
+      if (rb.width > 0 && rb.height > 0) return true;
+      const labs = el.labels || [];
+      for (let i = 0; i < labs.length; i++) {
+        const ls = window.getComputedStyle(labs[i]);
+        const lr = labs[i].getBoundingClientRect();
+        if (ls.display !== 'none' && ls.visibility !== 'hidden' && ls.opacity !== '0' && lr.width > 0 && lr.height > 0) return true;
+      }
+      return false;
+    }
+    if (s.opacity === '0') return false;
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
   }
@@ -100,28 +147,10 @@ function candidateMatchingBodyJs(args: CandidateCollectionArgs): string {
     return rect.top < window.innerHeight && rect.bottom > 0 &&
            rect.left < window.innerWidth && rect.right > 0;
   }
-  function bestSelector(el) {
-    if (el.id) return '#' + CSS.escape(el.id);
-    const name = el.getAttribute('name');
-    if (name) return el.tagName.toLowerCase() + '[name=' + JSON.stringify(name) + ']';
-    const aria = el.getAttribute('aria-label');
-    if (aria && aria.length < 80)
-      return el.tagName.toLowerCase() + '[aria-label=' + JSON.stringify(aria) + ']';
-    for (const attr of ['data-testid', 'data-asin']) {
-      const v = el.getAttribute(attr);
-      if (v && v.length < 60) return el.tagName.toLowerCase() + '[' + attr + '=' + JSON.stringify(v) + ']';
-    }
-    let node = el; let path = '';
-    for (let depth = 0; depth < 2 && node.parentElement; depth++) {
-      const p = node.parentElement;
-      const idx = Array.from(p.children).indexOf(node) + 1;
-      const seg = node.tagName.toLowerCase() + ':nth-child(' + idx + ')';
-      path = path ? seg + ' > ' + path : seg;
-      if (p.id) { path = '#' + CSS.escape(p.id) + ' > ' + path; break; }
-      node = p;
-    }
-    return path || el.tagName.toLowerCase();
-  }
+  // A selector that matches this element alone in the document, past the scan's time budget too: the one definition
+  // browser_overview shares (internal #420).
+${UNIQUE_SELECTOR_JS}
+  function bestSelector(el) { return __uniqueSelector(el, () => nowFn() > deadline); }
   function classify(el) {
     const tag = el.tagName.toLowerCase();
     if (tag === 'a') return 'link';
@@ -159,14 +188,43 @@ ${ELEMENT_NAME_JS}
   function record(el, score, by) {
     const prev = matchScore.get(el) || 0;
     if (score > prev) { matchScore.set(el, score); matchedByMap.set(el, by); }
+    // The DOM's more specific word for an equal score: a native button the tree also found is 'roleImplicit'
+    // (/code-review on #1011).
+    else if (score === prev && by === 'roleImplicit') matchedByMap.set(el, by);
     if (!pushed.has(el)) { candidates.push(el); pushed.add(el); }
   }
 
-  const all = root.querySelectorAll('*');
+  const all = __qsaIn(roots, '*');
   let candidates = [];
+  // Text the page never draws (DRAWS_NOTHING_JS in _element-name-js.ts): the text axes leave it out, visibleOnly or not
+  // (win2 on #1011: by:'text' with visibleOnly:false listed Amazon's <script> JSON). Text a hidden ancestor hides is
+  // hidden text, which visibleOnly decides. A search scoped into one of them (scope:'head') is answered as asked.
+  function notDrawnText(el) {
+    for (let a = __closest(el, __NOT_TEXT); a; a = __parent(a) ? __closest(__parent(a), __NOT_TEXT) : null) {
+      if (roots.some(function(r) { return a === r || __contains(a, r); })) return false;
+      if (__drawsNothing(a, true)) return true;
+    }
+    return false;
+  }
 
-  if (by === 'selector') {
-    const selectorMatches = Array.from(root.querySelectorAll(pat));
+  if (axMark !== null) {
+    // internal #420 — by:'role' / by:'ariaLabel' from the browser's accessibility tree, marked before this gather.
+    // First, so equal scores keep the tree's document order (a result's place is what results[0] means).
+    const marked = __qsaIn(roots, '[${AX_MARK_ATTR}]');
+    for (let i = 0; i < marked.length; i++) {
+      const ax = axOf(marked[i]);
+      if (ax) record(marked[i], ax.score, by);
+    }
+  }
+
+  // browser_search adds the DOM reading to the tree's marks: what it found before stays found (a hidden element the
+  // tree leaves out, a control under a misused aria-hidden, a node a re-render replaced after the marking), and an
+  // element both found keeps the higher score. The action resolver takes the tree's answer alone (axAlone), and reads
+  // the DOM only when the tree's answer is empty (resolveBrowserActionTarget).
+  if (axMark !== null && axAlone) {
+    // the tree's answer alone
+  } else if (by === 'selector') {
+    const selectorMatches = __qsaIn(roots, pat);
     for (let i = 0; i < selectorMatches.length; i++) {
       if (overBudget(i)) { aborted = true; break; }
       record(selectorMatches[i], 1.0, 'selector');
@@ -184,7 +242,7 @@ ${ELEMENT_NAME_JS}
       if (!direct) continue;
       const hay = cs ? direct : direct.toLowerCase();
       // What the page masks is not matched: a hit on hidden text would answer what the text says.
-      if (!hay.includes(needle) || __isMasked(el)) continue;
+      if (!hay.includes(needle) || __isMasked(el) || notDrawnText(el)) continue;
       if (hay === needle) record(el, 1.0, 'text');
       else record(el, 0.8, 'text');
     }
@@ -197,7 +255,7 @@ ${ELEMENT_NAME_JS}
       if (overBudget(i++)) { aborted = true; break; }
       const direct = Array.from(el.childNodes).filter(n => n.nodeType === 3).map(n => n.textContent || '').join('').trim();
       if (!direct) continue;
-      if (re.test(direct) && !__isMasked(el)) record(el, 0.9, 'regex');
+      if (re.test(direct) && !__isMasked(el) && !notDrawnText(el)) record(el, 0.9, 'regex');
     }
   } else if (by === 'role') {
     const needle = cs ? pat : pat.toLowerCase();
@@ -209,9 +267,9 @@ ${ELEMENT_NAME_JS}
       if (cmp === needle) record(el, 0.75, 'role');
     }
     // Implicit roles — score slightly higher because they're guaranteed by tag.
-    if (!aborted && needle === 'button')  for (const el of root.querySelectorAll('button')) record(el, 0.85, 'roleImplicit');
-    if (!aborted && needle === 'link')    for (const el of root.querySelectorAll('a[href]')) record(el, 0.85, 'roleImplicit');
-    if (!aborted && needle === 'heading') for (const el of root.querySelectorAll('h1,h2,h3,h4,h5,h6')) record(el, 0.85, 'roleImplicit');
+    if (!aborted && needle === 'button')  for (const el of __qsaIn(roots, 'button')) record(el, 0.85, 'roleImplicit');
+    if (!aborted && needle === 'link')    for (const el of __qsaIn(roots, 'a[href]')) record(el, 0.85, 'roleImplicit');
+    if (!aborted && needle === 'heading') for (const el of __qsaIn(roots, 'h1,h2,h3,h4,h5,h6')) record(el, 0.85, 'roleImplicit');
   } else if (by === 'ariaLabel') {
     const needle = cs ? pat : pat.toLowerCase();
     let i = 0;
@@ -268,7 +326,11 @@ export function buildCandidateCollectionJs(args: CandidateCollectionArgs): strin
     type: classify(el),
     text: elText(el),
     selector: bestSelector(el),
-    role: el.getAttribute('role') || undefined,
+    // internal #420 — the role the browser computed for an element the tree matched (a role attribute it ignored,
+    // role="presentation" on a button, or the first known of "switch checkbox", is not what it is), else the attribute.
+    // Only an ARIA role name (lowercase, doc-chapter too): Chrome's own names (LabelText, StaticText) are not roles a
+    // caller can ask for.
+    role: (/^[a-z]+(-[a-z]+)*$/.test((axOf(el) || {}).role || '') ? axOf(el).role : '') || el.getAttribute('role') || undefined,
     ariaLabel: el.getAttribute('aria-label') || undefined,
     matchedBy: matchedByMap.get(el),
     confidence: score(matchScore.get(el) || 0, visible),
@@ -315,11 +377,11 @@ export function buildCandidateCollectionJs(args: CandidateCollectionArgs): strin
  * (avoids re-non-uniqueness; plan §S5).
  */
 function candidatePoolJs(args: ActionFactsArgs): string {
-  const { by, pattern, scope, caseSensitive, role } = args;
+  const { by, pattern, scope, caseSensitive, role, axMark } = args;
   // maxResults/offset are unused by the tails (they take top-N of the full sorted
   // set); fixed values keep the shared body's interpolation total. The resolver
   // always collects visible elements and lets receivesEvents gate the viewport.
-  return `${candidateMatchingBodyJs({ by, pattern, scope, maxResults: 200, offset: 0, visibleOnly: true, inViewportOnly: false, caseSensitive })}
+  return `${candidateMatchingBodyJs({ by, pattern, scope, maxResults: 200, offset: 0, visibleOnly: true, inViewportOnly: false, caseSensitive, axMark, axAlone: true })}
   // ── ADR-023 Phase 1: action-target candidate pool (top-N, role-filtered). ──
   const N = ${AMBIGUITY_CANDIDATE_CAP};
   const D = ${CLIMB_MAX_DEPTH};
@@ -328,6 +390,11 @@ function candidatePoolJs(args: ActionFactsArgs): string {
   // cap so total/candidates reflect the role-filtered pool (plan §S4 role combine).
   const roleFilter = ${role ? JSON.stringify(role.toLowerCase()) : "null"};
   function roleMatches(el) {
+    // internal #420 — an element the accessibility tree matched passes on the role the browser computed, or on the
+    // attribute reading below, as before #1008 (role:'textbox' still takes a search field, a searchbox, by its name);
+    // the computed role adds to the attribute reading, it does not narrow it (/code-review on #1008).
+    const axr = axOf(el);
+    if (axr && axr.role === roleFilter) return true;
     const explicit = (el.getAttribute('role') || '').toLowerCase();
     if (explicit === roleFilter) return true;
     const tg = el.tagName.toLowerCase();
@@ -354,17 +421,67 @@ function candidatePoolJs(args: ActionFactsArgs): string {
     let node = el;
     for (let d = 0; node && d <= D; d++) {
       if (roleMatches(node)) return true;
-      node = node.parentElement;
+      node = __parent(node);
     }
     return false;
   }
-  const pool = roleFilter ? filtered.filter(function(e) { return roleMatchesChain(e.el); }) : filtered;
+  let pool = roleFilter ? filtered.filter(function(e) { return roleMatchesChain(e.el); }) : filtered;
+  // What an empty pool left out, for its answer (internal #420): it is not "nothing matches" when every match was
+  // hidden, of another role, or the scan stopped early (/code-review on the zero-match answer). Each match is counted
+  // on both tests, and the answer states the counts only, not what would make a match pressable. Counted only for an
+  // empty pool.
+  let seen = null;
+  if (pool.length === 0) {
+    const shown = new Set(filtered.map(function(e) { return e.el; }));
+    let hidden = 0, offRole = 0;
+    for (let i = 0; i < candidates.length; i++) {
+      if (!shown.has(candidates[i])) hidden++;
+      if (roleFilter && !roleMatchesChain(candidates[i])) offRole++;
+    }
+    // While a modal <dialog> is open, the browser's tree leaves out the page behind it (ignoredReasons
+    // activeModalDialog: no name, no role), so by:'role' and by:'ariaLabel' cannot find a match there. The top modal
+    // dialog holds the focus (the rest of the page is inert), so it is found from the focused element, through open
+    // shadow roots and slots (a web component's dialog), and a lower dialog of two stacked ones is behind it. In a
+    // shadow root, its outermost host stands for it. Said when part of what was searched lies outside it; with the focus in no
+    // modal dialog, a single one open on the page stands for it, and otherwise nothing is said.
+    let behindModal = false;
+    if (by === 'role' || by === 'ariaLabel') {
+      try {
+        // From Document's and ShadowRoot's own getters: a page's <img name="activeElement"> shadows document's (/code-review).
+        const docAct = Object.getOwnPropertyDescriptor(Document.prototype, 'activeElement').get;
+        const srAct = Object.getOwnPropertyDescriptor(ShadowRoot.prototype, 'activeElement').get;
+        const actGet = function(n) { return n === document ? docAct.call(n) : srAct.call(n); };
+        const pnGet = Object.getOwnPropertyDescriptor(Node.prototype, 'parentNode').get;
+        // The composed tree: an element slotted into a shadow root's dialog climbs through its slot (/code-review).
+        const slotGet = Object.getOwnPropertyDescriptor(Element.prototype, 'assignedSlot').get;
+        let a = actGet(document);
+        while (a && a.shadowRoot && actGet(a.shadowRoot)) a = actGet(a.shadowRoot);
+        let top = null;
+        for (let n = a; n; ) {
+          if (!top && n.nodeType === 1 && n.tagName === 'DIALOG' && __matches(n, ':modal')) top = n;
+          const p = (n.nodeType === 1 && slotGet.call(n)) || pnGet.call(n);
+          if (p && p.nodeType === 11 && p.host) { if (top) top = p.host; n = p.host; } else n = p;
+        }
+        if (top === null) {
+          const modals = Document.prototype.querySelectorAll.call(document, 'dialog:modal');
+          if (modals.length === 1) top = modals[0];
+        }
+        behindModal = top !== null && roots.some(function(r) { return !__contains(top, r); });
+      } catch (e) { /* a browser without :modal, or no DOM: not said */ }
+    }
+    seen = { matched: candidates.length, hidden: hidden, offRole: offRole, cut: aborted };
+    if (behindModal) seen.behindModal = true;
+  }
+  // internal #420 — a control with an equal accessible name wins over names containing it, among the matches seen and
+  // of the role asked for. Only a control: a heading or a section named exactly so stays beside the field whose name
+  // contains it, so the field is still found (/code-review on #1008).
+  function axExactControl(e) { const a = axOf(e.el); return !!a && a.score >= 0.95 && a.control; }
+  if (axMark !== null && pool.some(axExactControl)) pool = pool.filter(axExactControl);
   const top = pool.slice(0, N);`;
 }
 
 export function buildActionCandidateFactsJs(args: ActionFactsArgs): string {
-  // ADR-023 Phase 2b: click-only modal block (kept off for fill so its gather +
-  // the Phase 1 snapshot stay bit-equal). __modal = page-level ModalFacts;
+  // ADR-023 Phase 2b: click-only modal block (kept off for fill). __modal = page-level ModalFacts;
   // __occludedDialogIndexForEl maps a candidate to the modal/backdrop occluding it.
   const modalSetup = args.includeModal
     ? `
@@ -385,21 +502,87 @@ ${occluderIndexHelperJs()}`
   const sy = window.screenY;
 ${viewportOriginJs(args.pageZoom ?? 1)}
 
+  // The press rule browser_click's press path uses (press-landing.ts), for a 0x0 control pressed through its label.
+${pressLandingRuleJs()}
   function actNode(el) {
     const cs2 = window.getComputedStyle(el);
     const r = el.getBoundingClientRect();
-    const vis = cs2.display !== 'none' && cs2.visibility !== 'hidden' && cs2.opacity !== '0' && r.width > 0 && r.height > 0;
+    // The candidate filter's reading (internal #420: an element the accessibility tree matched is seen though the
+    // page draws it another way).
+    const vis = isVisible(el);
     // :disabled is ancestor-aware — a control inside <fieldset disabled> has
     // el.disabled === false but is functionally disabled (Codex Round 2 P2).
     let disabled;
-    try { disabled = el.matches(':disabled'); } catch (e) { disabled = !!el.disabled; }
+    try { disabled = __matches(el, ':disabled'); } catch (e) { disabled = !!el.disabled; }
     const enabled = !disabled && el.getAttribute('aria-disabled') !== 'true';
     let receivesEvents = false;
     const cx = r.left + r.width / 2;
     const cy = r.top + r.height / 2;
     if (cx >= 0 && cx < window.innerWidth && cy >= 0 && cy < window.innerHeight) {
       const hit = document.elementFromPoint(cx, cy);
-      receivesEvents = !!hit && (hit === el || el.contains(hit));
+      receivesEvents = !!hit && (hit === el || __contains(el, hit));
+    }
+    // A control a person presses through its own <label> (a 0x0 radio, an sr-only checkbox) is reached there, as
+    // browser_click's press path finds it (internal #420: listed receivesEvents:false in an ambiguity list). Shown in
+    // the list only, never the gate: a control the centre test refuses goes to the loose pass and the landing read,
+    // which presses the label; feeding this into the gate made the strict pass press the control's own 0x0 point
+    // (/code-review on #1018).
+    let reachedViaLabel = false;
+    if (!receivesEvents && el.labels) {
+      for (const lab of Array.from(el.labels)) {
+        const lr = lab.getBoundingClientRect();
+        if (lr.width === 0 || lr.height === 0) continue;
+        const lx = lr.left + lr.width / 2, ly = lr.top + lr.height / 2;
+        if (lx < 0 || ly < 0 || lx >= window.innerWidth || ly >= window.innerHeight) continue;
+        // A page that shadows closest or matches (a form control named so) must not fail the gather: the reach is
+        // then left unsaid (/code-review on #1018).
+        let how = '';
+        try { how = __dtmLandsOn(el, document.elementFromPoint(lx, ly)).how; } catch (e) { how = ''; }
+        if (how === 'own_label') { reachedViaLabel = true; break; }
+      }
+    }
+    // Outside the viewport: can scrolling bring it in? Not when it or an ancestor (across shadow roots and slots) is
+    // fixed (a collapsed drawer at left:-9999px, a web component's bottom sheet), nor when it lies before the start or
+    // past the end of what scrolls: the page, or the nearest scroll container it sits in (an app shell's
+    // main{overflow:auto}). Issue #441's e2e: the answer says "scroll it in" only where scrolling can.
+    let scrollsIntoView;
+    if (!(cx >= 0 && cx < window.innerWidth && cy >= 0 && cy < window.innerHeight)) {
+      const up = function(n) {
+        if (n.assignedSlot) return n.assignedSlot;
+        const p = __parent(n);
+        if (p) return p;
+        const rn = n.getRootNode ? n.getRootNode() : null;
+        return rn && rn !== document && rn.host ? rn.host : null;
+      };
+      // The nearest scroll container that is on screen decides (a tall dialog that scrolls, itself fixed); a fixed
+      // element or ancestor below it, or with none, cannot be scrolled to.
+      let fixed = false, box = null;
+      for (let n = el; n && n.nodeType === 1; n = up(n)) {
+        const st = window.getComputedStyle(n);
+        if (n !== el && /(auto|scroll|overlay)/.test(st.overflowY + ' ' + st.overflowX) &&
+            (n.scrollHeight > n.clientHeight || n.scrollWidth > n.clientWidth)) {
+          const nr = n.getBoundingClientRect();
+          if (nr.right > 0 && nr.bottom > 0 && nr.left < window.innerWidth && nr.top < window.innerHeight) { box = n; break; }
+        }
+        if (st.position === 'fixed') { fixed = true; break; }
+      }
+      let inRange;
+      if (box) {
+        const br = box.getBoundingClientRect();
+        const bx = r.left - br.left + box.scrollLeft, by = r.top - br.top + box.scrollTop;
+        inRange = bx + r.width > 0 && by + r.height > 0 && bx < box.scrollWidth && by < box.scrollHeight;
+      } else {
+        const de = document.documentElement;
+        const dx = r.left + window.scrollX, dy = r.top + window.scrollY;
+        inRange = dx + r.width > 0 && dy + r.height > 0 &&
+          dx < Math.max(de.scrollWidth, window.innerWidth) && dy < Math.max(de.scrollHeight, window.innerHeight);
+      }
+      scrollsIntoView = !fixed && inRange;
+    }
+    // Inside a modal dialog (its own contents, which the dialog does not block: codex on #1028).
+    let inModal;
+    if (scrollsIntoView !== undefined) {
+      try { inModal = !!__closest(el, 'dialog:modal,[aria-modal=true i]'); } catch (e) { inModal = !!__closest(el, '[aria-modal=true i]'); }
     }
     const tiRaw = el.getAttribute('tabindex');
     const ti = (tiRaw !== null && tiRaw.trim() !== '' && !isNaN(Number(tiRaw))) ? Number(tiRaw) : null;
@@ -410,10 +593,13 @@ ${viewportOriginJs(args.pageZoom ?? 1)}
       hasHref: el.tagName === 'A' && el.hasAttribute('href'),
       tabindex: ti,
       hasOnclick: el.hasAttribute('onclick'),
+      // internal #420 — the accessibility tree matched this element with a control role: pressable as it is.
+      axControl: !!(axOf(el) && axOf(el).control),
       cursorPointer: cs2.cursor === 'pointer',
       visible: vis,
       enabled: enabled,
       receivesEvents: receivesEvents,
+      reachedViaLabel: reachedViaLabel,
       // Role-filter match for THIS node (uses the same roleMatches predicate that
       // builds the pool, so input type is available). true when no role filter is
       // set. decideActionTarget gates the climb-resolved clickable on this so a
@@ -422,6 +608,8 @@ ${viewportOriginJs(args.pageZoom ?? 1)}
       // have admitted via a FARTHER role-matching ancestor — e.g. role:'button'
       // with an <a> nested in a div[role=button]).
       roleMatch: roleFilter ? roleMatches(el) : true,
+      scrollsIntoView: scrollsIntoView,
+      inModal: inModal,
       rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
     };
   }
@@ -431,7 +619,7 @@ ${viewportOriginJs(args.pageZoom ?? 1)}
     let node = el;
     for (let d = 0; d <= D && node; d++) {
       chain.push(actNode(node));
-      node = node.parentElement;
+      node = __parent(node);
     }
     return chain;
   }
@@ -448,7 +636,7 @@ ${viewportOriginJs(args.pageZoom ?? 1)}
     const lb = el.getAttribute('aria-labelledby');
     if (lb) for (const id of lb.split(/\\s+/)) { const n = document.getElementById(id); if (n) add(__textWithoutFields(n)); }
     if (el.id) { try { for (const lab of document.querySelectorAll('label[for=' + JSON.stringify(el.id) + ']')) add(__textWithoutFields(lab)); } catch (e) {} }
-    const wrapLabel = el.closest && el.closest('label');
+    const wrapLabel = el.nodeType === 1 ? __closest(el, 'label') : null;
     if (wrapLabel) add(__textWithoutFields(wrapLabel));
     let prev = el.previousElementSibling;
     let hops = 0;
@@ -461,7 +649,7 @@ ${viewportOriginJs(args.pageZoom ?? 1)}
   }
 
   function hintOf(el) {
-    let node = el.parentElement;
+    let node = __parent(el);
     let guard = 0;
     while (node && node !== document.body && guard < 40) {
       const r = node.getAttribute('role');
@@ -473,7 +661,7 @@ ${viewportOriginJs(args.pageZoom ?? 1)}
         const an = node.getAttribute('aria-label');
         return (lm + (an ? ' "' + an + '"' : '')).slice(0, 40);
       }
-      node = node.parentElement; guard++;
+      node = __parent(node); guard++;
     }
     return null;
   }
@@ -486,6 +674,9 @@ ${viewportOriginJs(args.pageZoom ?? 1)}
       chain: chainOf(el),
       type: classify(el),
       name: elText(el),
+      // What a candidate is listed as: the name a person reads (internal #420). name stays the identity the act
+      // gate compares, read the same way at act time.
+      shownName: __personName(el),
       role: roleAttr || null,
       ariaLabel: el.getAttribute('aria-label') || null,
       // Stable and not secret — for the by-axis fill's identity gate (buildFillActJs).
@@ -500,6 +691,7 @@ ${viewportOriginJs(args.pageZoom ?? 1)}
 
   return {
     total: pool.length,
+    ...(seen && { seen: seen }),
     returned: factsList.length,
     viewport: { screenX: sx, screenY: sy, dpr: dpr, monitorScale: monitorScale, chromeH: chromeH, chromeW: chromeW, innerWidth: window.innerWidth, innerHeight: window.innerHeight },
     candidates: factsList,${modalReturn}
@@ -508,21 +700,64 @@ ${viewportOriginJs(args.pageZoom ?? 1)}
 `;
 }
 
+/** internal #421 — the attribute a by-axis click puts on its resolved element, so the landing read can name it. */
+export const PRESS_TAG_ATTR = "data-dtm-press";
+
+/**
+ * internal #421 — the by-axis click's handle on its resolved element: re-gathers the same pool, checks the matched
+ * element is the one resolve saw (the fill act's identity gate), climbs, and marks the clickable with
+ * `data-dtm-press="<nonce>"`, so the landing read, the press guard and the cover read can find it by a selector.
+ * Older marks are removed first: one an earlier call could not remove would otherwise stay until the page reloads.
+ * Two clicks in flight on one tab are not supported (the press guard, the scroll save and the click probe are one
+ * slot per page as well). `buildUntagJs` removes this call's mark after the press or the refusal.
+ */
+export function buildTagResolvedJs(
+  args: ActionFactsArgs,
+  index: number,
+  climbDepth: number,
+  expect: { name: string; role: string | null; ariaLabel: string | null; tag: string; id: string | null; formName: string | null; total: number },
+  nonce: string,
+): string {
+  return `${candidatePoolJs(args)}
+  document.querySelectorAll('[${PRESS_TAG_ATTR}]').forEach(function(n) { n.removeAttribute('${PRESS_TAG_ATTR}'); });
+  if (pool.length !== ${expect.total}) return { ok: false, error: 'identity_changed' };
+  if (top.length <= ${index}) return { ok: false, error: 'index_out_of_range' };
+  const matched = top[${index}].el;
+  if (elText(matched) !== ${jsLiteral(expect.name)} || (matched.getAttribute('role') || null) !== ${jsLiteral(expect.role)} ||
+      (matched.getAttribute('aria-label') || null) !== ${jsLiteral(expect.ariaLabel)} || matched.tagName.toLowerCase() !== ${jsLiteral(expect.tag)} ||
+      (matched.id || null) !== ${jsLiteral(expect.id)} || (matched.getAttribute('name') || null) !== ${jsLiteral(expect.formName)}) {
+    return { ok: false, error: 'identity_changed' };
+  }
+  let el = matched;
+  for (let d = 0; d < ${climbDepth} && el; d++) el = __parent(el);
+  if (!el) return { ok: false, error: 'resolved_element_lost' };
+  el.setAttribute('${PRESS_TAG_ATTR}', ${jsLiteral(nonce)});
+  return { ok: true };
+})()`;
+}
+
+/** Remove the by-axis click's mark (`buildTagResolvedJs`). */
+export function buildUntagJs(nonce: string): string {
+  return `(function() { document.querySelectorAll('[${PRESS_TAG_ATTR}="' + ${jsLiteral(nonce)} + '"]').forEach(function(n) { n.removeAttribute('${PRESS_TAG_ATTR}'); }); return true; })()`;
+}
+
 /**
  * Build the injected-JS IIFE that ACTS on a by-axis fill target (browser_fill
  * by-axis, plan §S5 — the 2nd eval: gather→decide ran in node, this acts). It
  * re-runs the SAME candidate matching/pool as the gather eval (deterministic —
  * identical querySelectorAll order + scoring), re-selects `top[index]`, climbs
  * `climbDepth` ancestors to the resolved element, verifies it is fillable
- * (input / textarea / contenteditable), focuses it, sets the value via the native
+ * (input / textarea / contenteditable; a native select is set by SELECT_PICK_JS's
+ * rule instead, as the selector road sets it), focuses it, sets the value via the native
  * prototype setter + dispatches InputEvent/'change' (React/Vue-compatible — the
  * same path as the selector fill), and reads `element.value` back.
  *
  * Re-gather+index is used (NOT a fresh querySelector or an elementFromPoint
  * coordinate re-find) so a GSC dynamic class cannot re-match differently
  * (re-non-uniqueness) and an overlay cannot be mis-targeted (occlusion). Returns
- * `{ ok:true, actual, fullActualLen, fullMatches }` or `{ ok:false, error }`
- * (index_out_of_range / resolved_element_lost / not_fillable). Pinned by snapshot.
+ * `{ ok:true, actual, fullActualLen, fullMatches }` (and `chose`, `select` for a select) or `{ ok:false, error }`
+ * (index_out_of_range / resolved_element_lost / not_fillable) or `{ ok:false, selectError }` for a select refused
+ * untouched, or `{ ok:false, typingRefused }` for a field a person could not reach (internal #420). Pinned by snapshot.
  */
 export function buildFillActJs(
   args: ActionFactsArgs,
@@ -551,11 +786,11 @@ export function buildFillActJs(
   // neither is secret (PR 側 codex on #623's e83cb56).
   const mId = matched.id || null;
   const mForm = matched.getAttribute('name') || null;
-  if (mName !== ${JSON.stringify(expect.name)} || mRole !== ${JSON.stringify(expect.role)} || mAria !== ${JSON.stringify(expect.ariaLabel)} || mTag !== ${JSON.stringify(expect.tag)} || mId !== ${JSON.stringify(expect.id)} || mForm !== ${JSON.stringify(expect.formName)}) {
+  if (mName !== ${jsLiteral(expect.name)} || mRole !== ${jsLiteral(expect.role)} || mAria !== ${jsLiteral(expect.ariaLabel)} || mTag !== ${jsLiteral(expect.tag)} || mId !== ${jsLiteral(expect.id)} || mForm !== ${jsLiteral(expect.formName)}) {
     return { ok: false, error: 'identity_changed', detail: 'signature' };
   }
   let el = matched;
-  for (let d = 0; d < ${climbDepth} && el; d++) el = el.parentElement;
+  for (let d = 0; d < ${climbDepth} && el; d++) el = __parent(el);
   if (!el) return { ok: false, error: 'resolved_element_lost' };
 
   const tag = el.tagName;
@@ -567,10 +802,29 @@ export function buildFillActJs(
   const isTextInput = tag === 'INPUT' && !/^(button|submit|reset|checkbox|radio|range|color|file|image|hidden)$/.test(ty);
   const isTextArea = tag === 'TEXTAREA';
   const isEditable = el.isContentEditable === true;
-  if (!isTextInput && !isTextArea && !isEditable) {
-    return { ok: false, error: 'not_fillable', tag: tag.toLowerCase() + (ty ? '[type=' + ty + ']' : '') };
+  // A native <select> is set as the selector road sets it, by the same pick rule (the user's decision on #1024's
+  // follow-up: the by-axis call takes it in one step, not three). Refusals come back as selectError, untouched.
+  if (tag === 'SELECT') {
+${SELECT_PICK_JS}
+    const pk = __pickOption(el, ${jsLiteral(value)});
+    if (pk.error) return { ok: false, selectError: pk.error };
+    return __setPickedOption(el, pk, __isMasked(el), ${jsLiteral(value)});
+  }
+${FILL_KIND_JS}
+  const ax = typeof axOf === 'function' ? axOf(el) : null;
+  const axRole = ax && ax.role ? ax.role : null;
+  // What it is, for the next steps (internal #420): an option, a toggle, a choice widget that opens a list, something
+  // named a text field, or anything else (FILL_KIND_JS). A list shown as it is never resolves: its options are what a
+  // press takes (#1008). A read-only input that is a choice widget takes no text either, before focus moves.
+  if ((!isTextInput && !isTextArea && !isEditable) || __choiceInput(el, axRole)) {
+    // A native select never reaches here: it is set above, or refused by the pick rule.
+    return { ok: false, error: 'not_fillable', tag: tag.toLowerCase() + (ty ? '[type=' + ty + ']' : ''), kind: __fillKind(el, axRole), readOnlyChoice: __choiceInput(el, axRole) || undefined };
   }
 
+  // A field a person could not reach (disabled, not shown, under inert, outside an open modal dialog) is not written,
+  // nor focused first (internal #420).
+  const refused = __typingRefused(el);
+  if (refused) return { ok: false, typingRefused: refused };
   // Read before any page handler runs: one can replace the element, and a detached element has no
   // computed style left to show that it was masked (PR 側 codex on #623).
   const maskedBefore = __isMasked(el);
@@ -580,7 +834,12 @@ export function buildFillActJs(
   // mask (PR 側 codex on #623's 122185e). browser_fill by selector focuses in an evaluate of its own
   // before its first read, so this is the road that needed it.
   const maskedAfterFocus = __isMasked(el);
-  const val = ${JSON.stringify(value)};
+  // A page can make it read-only as it takes focus: nothing is written, and the answer says focus moved.
+  if (__choiceInput(el, axRole)) return { ok: false, error: 'not_fillable', tag: tag.toLowerCase() + (ty ? '[type=' + ty + ']' : ''), kind: 'widget', readOnlyChoice: true, afterFocus: true };
+  // ...and again once focus has arrived: its focus handler can open a modal dialog, which typing would then go to.
+  const refusedAfterFocus = __typingRefused(el);
+  if (refusedAfterFocus) return { ok: false, typingRefused: refusedAfterFocus };
+  const val = ${jsLiteral(value)};
   if (isTextInput || isTextArea) {
     if (typeof el.select === 'function') el.select();
     let proto = null;
@@ -646,14 +905,25 @@ export interface ClickableNode {
   tabindex: number | null;
   /** an `onclick` attribute is present */
   hasOnclick: boolean;
+  /** internal #420 — matched by the accessibility tree with a control role (absent from a DOM-read gather) */
+  axControl?: boolean;
   /** computed `cursor: pointer` */
   cursorPointer: boolean;
   /** display/visibility/opacity not hiding it AND size > 0 */
   visible: boolean;
   /** not `:disabled` (ancestor-aware — includes `<fieldset disabled>` descendants) and `aria-disabled !== "true"` */
   enabled: boolean;
-  /** `document.elementFromPoint(center)` hit is this node or a descendant (not occluded) */
+  /** `document.elementFromPoint(center)` hit is this node or a descendant (not occluded). The click's strict gate. */
   receivesEvents: boolean;
+  /** Centre outside the viewport only: whether scrolling the page can bring it in (not fixed, inside the page). */
+  scrollsIntoView?: boolean;
+  /** Centre outside the viewport only: whether it sits inside a modal dialog (one the dialog does not block). */
+  inModal?: boolean;
+  /**
+   * A centre of one of its own labels reaches it (internal #420). Shown in the ambiguity list only, never the gate:
+   * the loose pass and the landing read press the label.
+   */
+  reachedViaLabel?: boolean;
   /**
    * Role-filter match for this node: `false` ONLY when a `role` filter was given
    * AND this node's role does not satisfy it (computed in the gatherer via the
@@ -679,8 +949,10 @@ export interface CandidateFacts {
   chain: ClickableNode[];
   /** classify(): link / button / input / heading / text / other */
   type: string;
-  /** accessible-ish name (text / aria-label / placeholder); gatherer caps to 80 */
+  /** accessible-ish name (text / aria-label / placeholder); gatherer caps to 80. The act gate's identity. */
   name: string;
+  /** The name a person reads (aria-labelledby, aria-label, a widget's lent label, then text); what a candidate shows. */
+  shownName?: string;
   role: string | null;
   ariaLabel: string | null;
   /** The element's id and form `name` attribute — stable, not secret; the by-axis fill's identity gate */
@@ -725,12 +997,28 @@ export interface ViewportMetrics {
   innerHeight: number;
 }
 
+/** What a gather's pool left out (internal #420), so an empty pool is answered by what was there. */
+export interface PoolSeen {
+  /** matches found (before the visibility and role tests) */
+  matched: number;
+  /** of them, hidden: no box, or display / visibility / opacity hides them */
+  hidden: number;
+  /** of them, not of the role asked (role filter only) */
+  offRole: number;
+  /** not every match was read: the scan's time budget ran out, or the tree's list stopped at its cap */
+  cut: boolean;
+  /** by:'role' / by:'ariaLabel' only: a modal dialog is open and part of the search lies behind it, which the tree leaves out */
+  behindModal?: true;
+}
+
 /** Full return shape of `buildActionCandidateFactsJs` (success path). */
 export interface GatheredFacts {
   /** total matches in the full collection (may exceed candidates.length) */
   total: number;
   /** number of candidate facts returned (≤ AMBIGUITY_CANDIDATE_CAP) */
   returned: number;
+  /** What the pool left out: matches found, hidden ones, ones of another role, and whether the scan stopped early. */
+  seen?: PoolSeen;
   viewport: ViewportMetrics;
   candidates: CandidateFacts[];
   /** ADR-023 Phase 2b: page-level modal facts (present only on the click gather, `includeModal`). */
@@ -747,6 +1035,11 @@ export interface Actionability {
   visible: boolean;
   enabled: boolean;
   receivesEvents: boolean;
+  /**
+   * Present (true) when a press on one of its own labels reaches it though its centre does not: a 0x0 radio, an
+   * sr-only checkbox (internal #420). receivesEvents stays the centre test the gate used (/code-review on #1018).
+   */
+  viaLabel?: true;
 }
 
 export interface ResolvedActionTarget {
@@ -787,6 +1080,12 @@ export type ResolveDecision =
       truncated: boolean;
       candidates: AmbiguityCandidate[];
       next: string[];
+      /** Every match a person could press is only scrolled out of view (see decideActionTarget). */
+      offViewport?: true;
+      /** How many controls those matches are. */
+      offViewportCount?: number;
+      /** Every one of them sits inside a modal dialog: scrolled out of view within it, not blocked by it. */
+      offViewportInModal?: true;
     };
 
 export type ClickableStrength = "strong" | "medium" | "weak" | "none";
@@ -810,6 +1109,8 @@ export function clickableStrength(n: ClickableNode): ClickableStrength {
   if (
     STRONG_TAGS.has(n.tag) ||
     (n.tag === "a" && n.hasHref) ||
+    // internal #420 — the browser's accessibility tree says it is a control (Select2's combobox, Choices' combobox).
+    n.axControl === true ||
     (n.role !== null && STRONG_ROLES.has(n.role))
   ) {
     return "strong";
@@ -855,8 +1156,10 @@ function toFingerprint(f: CandidateFacts, clickable: ClickableNode | null): Ambi
   return {
     index: f.index,
     role: f.role,
-    name: f.name,
-    actionability: { visible: n.visible, enabled: n.enabled, receivesEvents: n.receivesEvents },
+    name: f.shownName || f.name,
+    // A press on its own label reaches it: said beside receivesEvents, which stays the centre test the gate used, so a
+    // refusal and its list agree (internal #420, /code-review on #1018).
+    actionability: { visible: n.visible, enabled: n.enabled, receivesEvents: n.receivesEvents, ...(n.reachedViaLabel ? { viaLabel: true as const } : {}) },
     rect: n.rect,
     nearestLabels: f.nearestLabels,
     containerHint: f.containerHint,
@@ -870,12 +1173,14 @@ export const AMBIGUITY_NEXT_HINTS: readonly string[] = [
   "Narrow the search with a scope (CSS selector or landmark container).",
   "Add distinguishing words from nearestLabels to the pattern.",
   "Combine with role to filter (e.g. role:'button').",
+  "A candidate with viaLabel:true is a choice too: a press on its own label reaches it, though its own point does not.",
+  "A candidate's name is the name a person reads (its accessible name); match it exactly with by:'ariaLabel'.",
 ];
 
 export const NO_ACTIONABLE_NEXT_HINTS: readonly string[] = [
   "Matches were found but none is an auto-clickable target (no strong interactive element within climb depth 3).",
   "Target a parent button/link, or use browser_click with a precise CSS selector.",
-  "Verify the element is on-screen and not covered by an overlay (receivesEvents=false means it is occluded or off-viewport).",
+  "Verify the element is on-screen and not covered by an overlay (receivesEvents=false means it is occluded or off-viewport; viaLabel:true means a press on its own label reaches it).",
 ];
 
 /**
@@ -895,7 +1200,7 @@ export const NO_ACTIONABLE_NEXT_HINTS: readonly string[] = [
 export function decideActionTarget(
   facts: CandidateFacts[],
   totalMatches: number,
-  opts: { requireReceivesEvents?: boolean } = {},
+  opts: { requireReceivesEvents?: boolean; viewport?: { innerWidth: number; innerHeight: number } } = {},
 ): ResolveDecision {
   const requireReceivesEvents = opts.requireReceivesEvents ?? true;
   const resolved = facts.map((f) => {
@@ -920,12 +1225,34 @@ export function decideActionTarget(
   const distinct = new Map<string, (typeof resolved)[number]>();
   for (const r of resolved) {
     if (r.actionable && r.clickable) {
-      const key = rectKey(r.clickable.rect);
+      // A box with no area is no evidence of being the same target: 0x0 radios a page stacks at one place are three
+      // (internal #420, the deep check on #1008).
+      const key = r.clickable.rect.w === 0 || r.clickable.rect.h === 0 ? `#${r.f.index}` : rectKey(r.clickable.rect);
       if (!distinct.has(key)) distinct.set(key, r);
     }
   }
 
-  if (distinct.size === 1) {
+  // A match the strict centre test refuses but a press on its own label reaches (a 0x0 radio, an sr-only checkbox) is
+  // still a choice a person sees. With one other match passing the test, pressing that one is a guess (internal #420:
+  // by:'role' radio pressed the plain radio beside two label-pressed ones, win2 on #1018). Only on the strict pass;
+  // the loose pass counts them already.
+  // A hidden control whose centre lies inside the passing match's box is the one that match is drawn for (Choices'
+  // opacity:0 select under its div[role=combobox], a skin over an sr-only checkbox): one control a person sees, not two
+  // (/code-review on #1022).
+  let viaLabelChoices = 0;
+  if (requireReceivesEvents && distinct.size === 1) {
+    const passing = [...distinct.values()][0].clickable!.rect;
+    const inside = (q: RectXYWH): boolean => {
+      const cx = q.x + q.w / 2, cy = q.y + q.h / 2;
+      return cx >= passing.x && cx <= passing.x + passing.w && cy >= passing.y && cy <= passing.y + passing.h;
+    };
+    for (const r of resolved) {
+      const n = r.clickable;
+      if (!r.actionable && n && n.visible && n.enabled && n.roleMatch !== false && n.reachedViaLabel && !inside(n.rect)) viaLabelChoices++;
+    }
+  }
+
+  if (distinct.size === 1 && viaLabelChoices === 0) {
     const r = [...distinct.values()][0];
     return { kind: "resolved", target: { index: r.f.index, rect: r.clickable!.rect, climbDepth: r.depth } };
   }
@@ -934,6 +1261,23 @@ export function decideActionTarget(
   const returned = facts.length;
   const truncated = totalMatches > returned;
   if (distinct.size === 0) {
+    // Only scrolled out of view: every match a person could press (visible, enabled, a clickable of the asked role) has
+    // its centre outside the viewport where scrolling brings it in, as after a fill scrolled the page. Matches with no
+    // clickable are not presses and do not count; a collapsed drawer's link does not count either (scrolling never shows
+    // it). Only when every match was read: a cut list may hold one in view (/code-review on the #441 fix).
+    const vp = opts.viewport;
+    const pressable = resolved.filter((r) => r.clickable && r.clickable.visible && r.clickable.enabled && r.clickable.roleMatch !== false);
+    const centreOutside = (q: RectXYWH): boolean => {
+      if (!vp || vp.innerWidth <= 0 || vp.innerHeight <= 0) return false;
+      const cx = q.x + q.w / 2, cy = q.y + q.h / 2;
+      return cx < 0 || cy < 0 || cx >= vp.innerWidth || cy >= vp.innerHeight;
+    };
+    if (!truncated && pressable.length > 0 && pressable.every((r) => centreOutside(r.clickable!.rect) && r.clickable!.scrollsIntoView === true)) {
+      // Matches that climb to one clickable are one control (as `distinct` counts them).
+      const offViewportCount = new Set(pressable.map((r) => r.clickable!.rect.w === 0 || r.clickable!.rect.h === 0 ? `#${r.f.index}` : rectKey(r.clickable!.rect))).size;
+      const inModal = pressable.every((r) => r.clickable!.inModal === true);
+      return { kind: "noActionable", total: totalMatches, returned, truncated, candidates, next: [], offViewport: true, offViewportCount, ...(inModal && { offViewportInModal: true as const }) };
+    }
     return { kind: "noActionable", total: totalMatches, returned, truncated, candidates, next: [...NO_ACTIONABLE_NEXT_HINTS] };
   }
   return { kind: "ambiguous", total: totalMatches, returned, truncated, candidates, next: [...AMBIGUITY_NEXT_HINTS] };
@@ -979,9 +1323,16 @@ export type ResolveActionOutcome =
       rect: RectXYWH;
       /** physical screen point (device px), ready for an OS mouse click */
       physical: { x: number; y: number };
+      /** ADR-040 — the tab the gather read (resolved once), when known. */
+      tabId?: string;
       /** 0 = matched element, 1..D = ancestor distance climbed */
       climbDepth: number;
       viewport: ViewportMetrics;
+      /**
+       * internal #420 — the accessibility tree's marks this target was found by; a second read of the same pool
+       * (the fill act, the click's mark) passes it on, and the caller clears the marks (`clearAxMarks`) after.
+       */
+      axMark?: string;
       /**
        * Identity of the MATCHED element (chain[0], i.e. top[index] before climb) +
        * the candidate-pool total. A by-axis fill re-gathers in a 2nd eval and must
@@ -999,6 +1350,11 @@ export type ResolveActionOutcome =
       truncated: boolean;
       candidates: AmbiguityCandidate[];
       next: string[];
+      offViewport?: true;
+      offViewportCount?: number;
+      offViewportInModal?: true;
+      /** With no match left (total 0): what the pool left out (internal #420). */
+      seen?: PoolSeen;
       /**
        * ADR-023 Phase 2b (click only): page-level modal facts + the top
        * candidate's occluding dialog index, propagated from the gather so the
@@ -1053,6 +1409,46 @@ export async function resolveBrowserActionTarget(args: ResolveActionArgs): Promi
     }
   }
   const pageZoom = await getPageZoom(tab, args.port);
+  // internal #420 — by:'role' and by:'ariaLabel' are the browser's accessibility tree's answers, marked in the page
+  // for the gather below. A tree that cannot be read leaves the DOM reading, as before.
+  let axMark: string | undefined;
+  let treeCut = false;
+  if (args.by === "role" || args.by === "ariaLabel") {
+    const nonce = randomUUID().slice(0, 8);
+    const marked = await markAxMatches({ by: args.by, pattern: args.pattern, caseSensitive: args.caseSensitive ?? false, nonce, ...(args.scope && { scope: args.scope }) }, tab, args.port);
+    // None marked, or none left after the gather's filters: the DOM reading answers, as before (an explicit role the
+    // browser computes as generic, a control under a misused aria-hidden): the tree adds what it finds, it does not
+    // take away what was found.
+    if (marked !== null && marked > 0) axMark = nonce;
+    // The tree's list stops at its cap (markAxMatches): a count read from it is not every match.
+    treeCut = marked !== null && marked >= AX_MARK_CAP;
+  }
+  let outcome = await gatherAndDecide(args, tab, pageZoom, axMark);
+  // Every mark filtered out (hidden, of another role): the DOM reading answers, as with none marked (/code-review on
+  // #1008: a close button under a misused aria-hidden beside a hidden element the tree names Close).
+  if (axMark !== undefined && outcome.kind === "noActionable" && outcome.total === 0) {
+    await clearAxMarks(axMark, tab, args.port);
+    axMark = undefined;
+    const tree = treeCut && outcome.seen ? { ...outcome, seen: { ...outcome.seen, cut: true } } : outcome;
+    outcome = await gatherAndDecide(args, tab, pageZoom, undefined);
+    // The DOM reading found none either, or ran out of time finding none: the answer is the tree's, which counted the
+    // matches it filtered out (a hidden field named by its <label> reads as "nothing matches" to the DOM reading;
+    // /code-review on this answer).
+    const domNone = (outcome.kind === "noActionable" && outcome.total === 0) || (outcome.kind === "error" && outcome.code === "Timeout");
+    const domMatched = outcome.kind === "noActionable" ? (outcome.seen?.matched ?? 0) : 0;
+    if (domNone && (tree.seen?.matched ?? 0) > domMatched) outcome = tree;
+  }
+  // The marks stay for a resolved target's second read (the fill act, the click's mark): its caller clears them.
+  if (axMark !== undefined && outcome.kind !== "resolved") await clearAxMarks(axMark, tab, args.port);
+  return outcome;
+}
+
+async function gatherAndDecide(
+  args: ResolveActionArgs,
+  tab: string | null,
+  pageZoom: number,
+  axMark: string | undefined,
+): Promise<ResolveActionOutcome> {
   const expr = buildActionCandidateFactsJs({
     pageZoom,
     by: args.by,
@@ -1060,8 +1456,9 @@ export async function resolveBrowserActionTarget(args: ResolveActionArgs): Promi
     scope: args.scope,
     caseSensitive: args.caseSensitive ?? false,
     role: args.role,
+    ...(axMark !== undefined && { axMark }),
     // ADR-023 Phase 2b: only the click path needs the modal-blocking preflight;
-    // fill leaves it off so its gather stays bit-equal with the Phase 1 snapshot.
+    // fill leaves it off.
     includeModal: args.action === "click",
   });
   let raw: unknown;
@@ -1086,6 +1483,7 @@ export async function resolveBrowserActionTarget(args: ResolveActionArgs): Promi
     // per-action default (fill = false, click = true). Issue #441 rescue 1st pass
     // passes false to resolve an off-viewport candidate before scrolling it in.
     requireReceivesEvents: args.requireReceivesEvents ?? (args.action !== "fill"),
+    viewport: gathered.viewport,
   });
   if (decision.kind === "resolved") {
     // Identity of the matched element (chain[0] = top[index] before climb) so a
@@ -1098,8 +1496,11 @@ export async function resolveBrowserActionTarget(args: ResolveActionArgs): Promi
       index: decision.target.index,
       rect: decision.target.rect,
       physical: physicalPoint(decision.target.rect, gathered.viewport),
+      // ADR-040 — the tab the gather read, so the click finds that tab's window, not one resolved again.
+      ...(tab !== null && { tabId: tab }),
       climbDepth: decision.target.climbDepth,
       viewport: gathered.viewport,
+      ...(axMark !== undefined && { axMark }),
       matched: {
         name: f?.name ?? "",
         role: f?.role ?? null,
@@ -1116,6 +1517,8 @@ export async function resolveBrowserActionTarget(args: ResolveActionArgs): Promi
   // against the modal blocker (Round 3 P1-R3-1). Reconstruct the outcome (decision
   // is a ResolveDecision, which has no modal fields) — ResolveDecision stays
   // unchanged; only ResolveActionOutcome.noActionable carries these (Round 4 P1).
+  // An empty pool carries what it left out, for the answer's words (internal #420).
+  const seen = decision.kind === "noActionable" && decision.total === 0 && gathered.seen ? { seen: gathered.seen } : {};
   if (decision.kind === "noActionable" && gathered.modalFacts) {
     // Use the TOP candidate (score order) as the representative occluded target
     // (plan §2.4). If the top candidate is not modal-occluded but a lower-ranked
@@ -1124,11 +1527,12 @@ export async function resolveBrowserActionTarget(args: ResolveActionArgs): Promi
     // intended target is the top match and a modal covers it) escalates correctly.
     return {
       ...decision,
+      ...seen,
       modalFacts: gathered.modalFacts,
       occludedTopByDialogIndex: gathered.candidates[0]?.occludedByDialogIndex ?? null,
     };
   }
-  return decision;
+  return decision.kind === "noActionable" ? { ...decision, ...seen } : decision;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1353,7 +1757,7 @@ ${ELEMENT_NAME_JS}
       const tg = node.tagName ? node.tagName.toLowerCase() : '';
       if (tg === 'nav') return 'navigation';
       if (tg === 'aside') return 'complementary';
-      node = node.parentElement; guard++;
+      node = __parent(node); guard++;
     }
     return null;
   }
@@ -1366,15 +1770,15 @@ ${ELEMENT_NAME_JS}
     return (r.width * r.height) >= vpArea * 0.8;
   }
   function hasBackdropFor(el) {
-    try { if (el.matches(':modal')) return true; } catch (e) {}
+    try { if (__matches(el, ':modal')) return true; } catch (e) {}
     // A viewport-covering fixed/absolute sibling layer (of the dialog or an ancestor
     // up to 4 levels) that does NOT contain the dialog = a backdrop/scrim.
     let node = el, guard = 0;
     while (node && node !== document.body && guard < 4) {
-      const parent = node.parentElement;
+      const parent = __parent(node);
       if (parent) {
         for (const s of parent.children) {
-          if (s === node || s.contains(el)) continue;
+          if (s === node || __contains(s, el)) continue;
           if (isBackdropLike(s)) return true;
         }
       }
@@ -1385,7 +1789,7 @@ ${ELEMENT_NAME_JS}
   function siblingsInertFor(el) {
     if (!document.body) return false;
     for (const c of document.body.children) {
-      if (c.contains(el)) continue;
+      if (__contains(c, el)) continue;
       if (c.hasAttribute('inert') || c.getAttribute('aria-hidden') === 'true') {
         const r = c.getBoundingClientRect();
         if (r.width > 0 && r.height > 0) return true;
@@ -1404,10 +1808,10 @@ ${ELEMENT_NAME_JS}
     const visible = cs.display !== 'none' && cs.visibility !== 'hidden' && cs.opacity !== '0' && br.width > 0 && br.height > 0;
     const tag = el.tagName.toLowerCase();
     let nativeModal = false;
-    if (tag === 'dialog' && el.open === true) { try { nativeModal = el.matches(':modal'); } catch (e) { nativeModal = true; } }
+    if (tag === 'dialog' && el.open === true) { try { nativeModal = __matches(el, ':modal'); } catch (e) { nativeModal = true; } }
     const tr = cs.transform && cs.transform !== 'none';
     const offscreen = !!tr && (rect.x + rect.w <= 0 || rect.x >= VW || rect.y + rect.h <= 0 || rect.y >= VH);
-    if (ae && el.contains(ae)) activeInDialog = true;
+    if (ae && __contains(el, ae)) activeInDialog = true;
     cands.push({
       role: (el.getAttribute('role') || '').toLowerCase() || null,
       tag: tag,
@@ -1544,15 +1948,15 @@ export function detectModal(facts: ModalFacts): ModalVerdict {
  * scrim (library modals put it in a sibling element, outside the dialog subtree).
  */
 function occluderIndexHelperJs(): string {
-  return `  const __mNodes = Array.prototype.slice.call(document.querySelectorAll('[role="dialog"],[role="alertdialog"],[aria-modal="true"],dialog'));
+  return `${SAFE_DOM_JS}  const __mNodes = Array.prototype.slice.call(document.querySelectorAll('[role="dialog"],[role="alertdialog"],[aria-modal="true"],dialog'));
   function __mBackdrops(d) {
     const out = [];
     let node = d, guard = 0;
     while (node && node !== document.body && guard < 4) {
-      const parent = node.parentElement;
+      const parent = __parent(node);
       if (parent) {
         for (const s of parent.children) {
-          if (s === node || s.contains(d)) continue;
+          if (s === node || __contains(s, d)) continue;
           try {
             const cs = window.getComputedStyle(s);
             if ((cs.position === 'fixed' || cs.position === 'absolute') && cs.display !== 'none' && cs.visibility !== 'hidden') {
@@ -1571,9 +1975,9 @@ function occluderIndexHelperJs(): string {
     if (!hit) return null;
     for (let i = 0; i < __mNodes.length; i++) {
       const d = __mNodes[i];
-      if (d === hit || d.contains(hit)) return i;
+      if (d === hit || __contains(d, hit)) return i;
       const bds = __mBd[i];
-      for (let j = 0; j < bds.length; j++) { if (bds[j] === hit || bds[j].contains(hit)) return i; }
+      for (let j = 0; j < bds.length; j++) { if (bds[j] === hit || __contains(bds[j], hit)) return i; }
     }
     return null;
   }
@@ -1582,7 +1986,7 @@ function occluderIndexHelperJs(): string {
     const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
     if (cx < 0 || cx >= window.innerWidth || cy < 0 || cy >= window.innerHeight) return null;
     const hit = document.elementFromPoint(cx, cy);
-    if (!hit || hit === el || el.contains(hit)) return null;
+    if (!hit || hit === el || __contains(el, hit)) return null;
     return __occluderDialogIndex(hit);
   }`;
 }
@@ -1602,7 +2006,9 @@ export function buildModalOccluderProbeJs(selector: string): string {
   if (!el) return { found: false };
   const __modal = ${buildPageLevelModalFactsJs()};
 ${occluderIndexHelperJs()}
-  return { found: true, occludedByDialogIndex: __occludedDialogIndexForEl(el), modalFacts: __modal };
+  const insideDialogIndices = [];
+  for (let i = 0; i < __mNodes.length; i++) { if (__contains(__mNodes[i], el)) insideDialogIndices.push(i); }
+  return { found: true, occludedByDialogIndex: __occludedDialogIndexForEl(el), insideDialogIndices: insideDialogIndices, modalFacts: __modal };
   } catch (e) { return { found: false }; }
 })()`;
 }
@@ -1610,6 +2016,12 @@ ${occluderIndexHelperJs()}
 export interface SelectorModalProbe {
   modalFacts: ModalFacts;
   occludedByDialogIndex: number | null;
+  /**
+   * Indices into `modalFacts.dialogCandidates` of the dialogs that contain the element (internal #418): a cover
+   * that belongs to the dialog the element is in does not put the element behind that dialog. Absent from an
+   * older probe.
+   */
+  insideDialogIndices?: number[];
 }
 
 /**
@@ -1628,7 +2040,8 @@ export async function probeSelectorModalOcclusion(
   } catch {
     return null;
   }
-  const r = raw as { found?: boolean; occludedByDialogIndex?: number | null; modalFacts?: ModalFacts } | null;
+  const r = raw as { found?: boolean; occludedByDialogIndex?: number | null; insideDialogIndices?: unknown; modalFacts?: ModalFacts } | null;
   if (!r || r.found !== true || !r.modalFacts) return null;
-  return { modalFacts: r.modalFacts, occludedByDialogIndex: r.occludedByDialogIndex ?? null };
+  const inside = Array.isArray(r.insideDialogIndices) ? r.insideDialogIndices.filter((i): i is number => typeof i === "number") : undefined;
+  return { modalFacts: r.modalFacts, occludedByDialogIndex: r.occludedByDialogIndex ?? null, ...(inside !== undefined && { insideDialogIndices: inside }) };
 }

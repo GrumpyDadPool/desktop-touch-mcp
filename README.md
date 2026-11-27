@@ -24,7 +24,7 @@ npx -y @harusame64/desktop-touch-mcp
 - **🛑 An act that cannot be done is refused, not reported as done** — input that would not reach the field, a window blocked by a dialog, a closed window, a window on another virtual desktop: nothing is sent, and the reply names the reason and what to do next. An act aimed by `hwnd` never lands in another window with the same title.
 - **🌐 Reads deep windows (2.1)** — The UI Automation read goes to depth 64 and 500 elements. Chrome, Edge and VS Code pages, which 2.0 called blind, Explorer and Settings values it left out, and Word's body are read and can be acted on (a Chrome page: 6 elements in 387 ms → 45 in 186 ms).
 - **🎯 Set-of-Marks (SoM) visual fallback** — Games, RDP sessions and apps with no accessibility tree still return clickable elements: when UIA is blind, `desktop_discover` and `screenshot(detail="text")` switch to a Hybrid Non-CDP pipeline — Rust-powered grayscale + bilinear upscale → Windows OCR → clustering → red bounding boxes with numbered badges (`[1]`, `[2]`…). Two representations come back: a PNG for spatial orientation and an `elements[]` list with `clickAt` coords — no CDP required.
-- **⌨️ Types where background input does not reach** — Windows Terminal, after asking the user each time (needs an MCP client with elicitation, over stdio), and Word's body, at Word's caret whether it is in front or behind.
+- **⌨️ Types where background input does not reach** — Windows Terminal, where `desktop_act` asks the user each time (needs an MCP client with elicitation, over stdio) and `terminal` / `keyboard` check the tab before pasting, and Word's body, at Word's caret whether it is in front or behind.
 - **🔐 Key Locker — the terminal autofills your SSH / sudo passwords** — Save a credential once into the locker's own secure dialog (stored encrypted on your machine with Windows DPAPI; never shown to the assistant), then run `ssh` / `sudo` in a console opened by `key_locker(action='launch_console')` — the password is filled in automatically when the hidden prompt appears, with a per-fill confirmation prompt by default. See [Key Locker](docs/guide.md#key-locker-terminal-credential-autofill).
 - **⚡ Rust native core** — The UIA bridge and image diffing are a Rust native addon (`napi-rs` + `windows-rs`): UIA is called over COM from a dedicated thread instead of spawning PowerShell, and image diffs use SSE2 SIMD. Without the addon, every function falls back to PowerShell transparently. The npm launcher fetches only the GitHub Release matching its version and verifies the Windows runtime zip before extracting it.
 - **LLM-native design** — Built around how LLMs think, not how humans click. `run_macro` batches multiple operations into a single API call; `diffMode` sends only the windows that changed since the last frame. Minimal tokens, minimal round-trips.
@@ -47,6 +47,7 @@ npx -y @harusame64/desktop-touch-mcp
 | OS | Windows 10 / 11 (64-bit). **macOS 14+ on Apple Silicon: limited preview, 4 tools only** — see [macOS (preview)](#macos-preview) |
 | Node.js | v20+ recommended (tested on v22+) — **to develop or run the test suite, `^22.12 || ^24 || >=26`** — the test runner's own range since #658, which excludes odd majors such as 23 and 25 |
 | PowerShell | 5.1+ (bundled with Windows) — used only as fallback when the Rust native engine is unavailable |
+| .NET | .NET 10 Desktop Runtime (x64), for the bundled helpers: OCR, the Key Locker, and typing into a console window in the background. Without it OCR and the Key Locker do not run, and background typing into a console falls back to posted characters, which can lose a run of the same character |
 | Claude CLI | `claude` command must be available |
 
 > **Note:** nut-js native bindings require the Visual C++ Redistributable.
@@ -184,7 +185,7 @@ For a local checkout, register the built server directly:
 
 > **Limited preview.** The macOS build has only 4 of the tools — a small subset of the Windows build — and its behaviour may change between releases.
 
-On an Apple Silicon Mac (macOS 14 or later) the same `npx` command starts a macOS server with four tools: `desktop_state`, `desktop_discover`, `desktop_act` (press, replace or append text) and `screenshot` (one window). The other tools are Windows-only and are not listed on macOS.
+On an Apple Silicon Mac (macOS 14 or later) the same `npx` command starts a macOS server with four tools: `desktop_state`, `desktop_discover`, `desktop_act` (press, open a Finder sidebar entry, replace or append text) and `screenshot` (one window). The other tools are Windows-only and are not listed on macOS.
 
 - Grant **Accessibility** — and **Screen Recording** for window titles and screenshots — to the app that runs the server (Terminal, iTerm, VS Code, the Claude app, …) in System Settings › Privacy & Security. On recent macOS the Accessibility pane can have another name; these commands open the two panes directly:
   ```bash
@@ -214,7 +215,7 @@ On an Apple Silicon Mac (macOS 14 or later) the same `npx` command starts a macO
 | `screenshot` | Multi-mode capture: `detail='text'` (UIA/OCR), `diffMode` (P-frame), `dotByDot` (1:1), and `background`. Returns a cheap `screenshot://by-ref/{id}` link to the saved image instead of inlining pixels every time. |
 | `screenshot_query` / `screenshot_gc` | Inspect and prune the on-disk screenshot cache behind the by-ref links: `screenshot_query` lists saved captures without re-reading pixels; `screenshot_gc` reclaims space by retention policy (dry-run by default). |
 | `workspace_snapshot` | Instant session orientation: all window thumbnails + UI summaries in one call. |
-| `server_status` | Diagnostic check for native engine health and feature activation. |
+| `server_status` | Diagnostic check for native engine health and feature activation, and which version answered (`version`). |
 
 ### ⌨️ Input & Control
 | Tool | Description |
@@ -241,7 +242,7 @@ On an Apple Silicon Mac (macOS 14 or later) the same `npx` command starts a macO
 | `workspace_launch` | Launch apps and auto-detect new HWNDs (supports localized titles). |
 | `run_macro` | Batch up to 50 operations into a single round-trip for maximum efficiency. |
 | `clipboard` / `notification_show` | System-level text exchange and user alerts. |
-| `key_locker` | Manage credentials the terminal autofills for you (SSH key passphrases, sudo / login passwords). Secrets are entered once into the locker's own secure dialog and stored encrypted on this machine (Windows DPAPI); they are never shown to the assistant. `action='launch_console'` opens an autofill-capable console (returns a `paneId` to drive `ssh`/`sudo` into via `terminal`); `save` / `list` / `forget` / `set_policy` / `status` manage bindings; `fill_once` asks you to type a password once into a prompt autofill does not handle (nothing saved). Autofill and `fill_once` only work in a console opened by `launch_console`. Disable with `DESKTOP_TOUCH_DISABLE_KEY_LOCKER=1`. |
+| `key_locker` | Manage credentials the terminal autofills for you (SSH key passphrases, sudo / login passwords). Secrets are entered once into the locker's own secure dialog and stored encrypted on this machine (Windows DPAPI); they are never shown to the assistant. `action='launch_console'` opens an autofill-capable console (returns a `paneId` to drive `ssh`/`sudo` into via `terminal`); `save` / `list` / `forget` / `set_policy` / `status` manage bindings; `fill_once` asks you to type a password once into a prompt autofill does not handle (nothing saved; with a `tag` it is kept in memory for that pane until the pane closes, and later fills ask only Fill / Cancel). Autofill and `fill_once` only work in a console opened by `launch_console`. Disable with `DESKTOP_TOUCH_DISABLE_KEY_LOCKER=1`. |
 
 ### 📊 Office (Excel)
 | Tool | Description |
@@ -324,3 +325,5 @@ Thank you for building with me!
 ## License
 
 MIT
+
+Provided as is, without warranty. No telemetry: see the [privacy policy](https://harusame64.github.io/desktop-touch-mcp/articles/privacy.html) for what it sends and keeps, and the [security policy](https://github.com/Harusame64/desktop-touch-mcp/blob/main/SECURITY.md) to report a vulnerability.

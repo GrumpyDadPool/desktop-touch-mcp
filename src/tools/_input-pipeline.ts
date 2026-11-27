@@ -31,7 +31,116 @@ import {
   type ResolvedWindow,
 } from "./_resolve-window.js";
 import { logDispatchSink } from "./_resolve-log.js";
-import { getWindowRectByHwnd } from "../engine/win32.js";
+import { getWindowRectByHwnd, getWindowProcessId, getWindowTitleW, getWindowRoot, getWindowClassName, windowFromPoint, getWindowDpi, pageSurfaceDeps } from "../engine/win32.js";
+import { wheelPointOnPage, type WheelPointDeps, type WheelPagePoint, type PointNotUsed } from "../engine/page-wheel-point.js";
+import { resolvePageSurface } from "../engine/page-surface.js";
+import { tabOfFrame, type TabOfFrameDeps } from "../engine/cdp-tab-of-frame.js";
+
+/** internal #431 — the platform the sideways retry asks for; tests stand in for it. */
+export const wheelRetryDeps = { platform: (): NodeJS.Platform => process.platform };
+
+/** Exported so tests can replace the window reads (ADR-040 PR ②). */
+export const wheelPointDeps: WheelPointDeps = {
+  rootOf: (h) => getWindowRoot(h),
+  classOf: (h) => getWindowClassName(h),
+  pointAt: (x, y) => windowFromPoint(x, y),
+  rectOf: (h) => getWindowRectByHwnd(h),
+  // Each read is wrapped so a test's partial mock of win32.js fails inside the guarded call, not at import.
+  surface: {
+    isIconic: (h) => pageSurfaceDeps.isIconic(h),
+    isCloaked: (h) => pageSurfaceDeps.isCloaked(h),
+    descendants: (h) => pageSurfaceDeps.descendants(h),
+  },
+};
+
+/**
+ * `wheelPointOnPage`, or `keep` when a read throws (a rect or WindowFromPoint read the deps do not guard):
+ * a missing instrument keeps the caller's point, as invariant 3 asks, and never throws out of the dispatch.
+ */
+function pagePointOrKeep(hwnd: bigint, at?: WheelParams["at"], inContents?: readonly bigint[]): WheelPagePoint {
+  try {
+    return wheelPointOnPage(hwnd, wheelPointDeps, at !== undefined ? { x: at.screenX, y: at.screenY } : undefined, inContents);
+  } catch {
+    return { kind: "keep" };
+  }
+}
+
+/** ms the contents-area read is given before the page is left unplaced, as before (internal #409). */
+const CONTENTS_READ_TIMEOUT_MS = 500;
+
+/**
+ * internal #409 — `pagePointOrKeep`, and when the frame's page windows could not be told apart, once more with the
+ * windows its contents area draws Documents in (UIA). A side panel or an extension's panel beside the page made the
+ * page unplaceable, so the wheel kept the frame's centre (on the panel, in a narrow window) and Tier 1 searched the
+ * whole frame. No read, a timeout, or a frame without a contents area keeps the first answer.
+ */
+async function placedPagePoint(hwnd: bigint, at?: WheelParams["at"]): Promise<WheelPagePoint> {
+  const first = pagePointOrKeep(hwnd, at);
+  if (first.kind !== "keep" || first.ambiguousFrame === undefined) return first;
+  const inContents = await contentsWindowsOf(first.ambiguousFrame);
+  if (inContents === null) return first;
+  const placed = pagePointOrKeep(hwnd, at, inContents);
+  return placed.kind === "point" ? { ...placed, inContents } : placed;
+}
+
+/**
+ * internal #409 — the windows a Chromium frame's contents area draws its Documents in (`uiaPageWindowsInContents`), or
+ * null: no such read in this build, no answer within `CONTENTS_READ_TIMEOUT_MS`, a failed or empty read, or a handle
+ * that does not parse.
+ */
+async function contentsWindowsOf(frame: bigint): Promise<bigint[] | null> {
+  const read = nativeUia?.uiaPageWindowsInContents;
+  if (typeof read !== "function") return null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const windows = await Promise.race([
+    read(frame.toString()).catch(() => null),
+    new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), CONTENTS_READ_TIMEOUT_MS); }),
+  ]).finally(() => clearTimeout(timer));
+  if (!Array.isArray(windows) || windows.length === 0) return null;
+  try {
+    return windows.map((w) => BigInt(w));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * internal #404 — tells the caller whether the point it gave is the one this read put on the wheel. Told on every
+ * read, so a later read (Tier 3's, after Tier 1) replaces an earlier one's answer.
+ */
+function tellPointUse(params: WheelParams, pagePoint: WheelPagePoint): void {
+  if (params.at === undefined) return;
+  params.onPointNotUsed?.(pagePoint.kind === "not_visible" ? undefined : pagePoint.pointNotUsed);
+}
+
+/** ms a tab is given to answer its visibilityState before it counts as no answer (ADR-040 PR ③). */
+const TAB_VISIBILITY_TIMEOUT_MS = 500;
+
+/**
+ * ADR-040 PR ③ — the reads `tabOfFrame` makes for the CDP road, on the configured port. Exported so tests
+ * can replace them; each is wrapped so a test's partial mock fails inside the guarded call, not at import.
+ */
+export const tabOfFrameDeps: TabOfFrameDeps = {
+  surface: wheelPointDeps.surface,
+  frameRect: (h) => getWindowRectByHwnd(h),
+  frameScale: (h) => getWindowDpi(h) / 96,
+  frameTitle: (h) => getWindowTitleW(h),
+  contentsWindows: (h) => contentsWindowsOf(h),
+  windowsOf: (ids) => getWindowsForTargets(ids, getCdpPort()),
+  visibility: async (id) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        evaluateInTab("document.visibilityState", id, getCdpPort()),
+        new Promise<undefined>((r) => { timer = setTimeout(() => r(undefined), TAB_VISIBILITY_TIMEOUT_MS); }),
+      ]);
+    } catch {
+      return undefined;
+    } finally {
+      clearTimeout(timer);
+    }
+  },
+};
 import { nativeUia, nativeWin32, nativeL1 } from "../engine/native-engine.js";
 import {
   captureFrame,
@@ -43,10 +152,16 @@ import {
 import {
   listTabsLight,
   dispatchWheelInTab,
+  dispatchPointerAwayInTab,
   readScrollPositionInTab,
+  armWheelObserver,
+  getBrowserProcessId,
+  getWindowsForTargets,
+  evaluateInTab,
 } from "../engine/cdp-bridge.js";
 import { getCdpPort } from "../utils/desktop-config.js";
 import type { Rect } from "../engine/vision-gpu/types.js";
+import { isUndockedDevToolsTitle } from "../engine/browser-frames.js";
 
 /**
  * Win32 class name of a Chrome / Edge **top-level** window. Used as the gate
@@ -56,20 +171,14 @@ import type { Rect } from "../engine/vision-gpu/types.js";
  * **sub-windows** — popup menus, dropdowns) which can never be a scroll
  * destination, so the gate is now an equality on the top-level class only.
  *
- * **Known carry-over (Electron / multi-Chromium-app desktops)**: Chrome /
- * Edge / Slack / VS Code / Discord / Teams all use the same class name for
- * their top-level windows because they share the Chromium frame. When the
- * user has Chrome running with `--remote-debugging-port=9222` AND scrolls a
- * different Chromium-shell app (Slack, VS Code), the gate matches and the
- * `listTabsLight` probe succeeds — the wheel then mis-routes to Chrome.
- * Phase 3 accepts this risk because:
- *   1. Other Chromium-shell apps rarely run with a public CDP port (they
- *      don't expose `--remote-debugging-port` by default).
- *   2. When they do, the user has opted into CDP control and the
- *      destination ambiguity is theirs to manage (e.g. distinct ports).
- *   3. Phase 5 will tighten by cross-checking the HWND's PID against the
- *      `Target.getTargets()` window-owner PID via CDP — out of scope for
- *      Phase 3 to avoid scope creep. ADR §7 OQ3 / OQ6 carry-over.
+ * **Electron / multi-Chromium-app desktops**: Chrome / Edge / Slack / VS Code /
+ * Discord / Teams all use the same class name for their top-level windows
+ * because they share the Chromium frame. The gate matches all of them; since
+ * internal #319 item 2, `resolveCdpDestinationForHwnd` then compares the
+ * HWND's process with the CDP browser's (`SystemInfo.getProcessInfo`), so a
+ * window of another app or browser is not promoted to the CDP browser's page.
+ * When the browser's process cannot be read that check is skipped; ADR-040 PR ③ then promotes only to the
+ * tab the window itself shows (`tabOfFrame`).
  *
  * Future: if Edge's top-level class diverges in a Windows update, extend
  * this to a `new Set([...])` lookup. As of 2026-05 both Chrome and Edge
@@ -85,6 +194,32 @@ const CHROMIUM_TOP_LEVEL_CLASS = "Chrome_WidgetWin_1";
  * at least this many px.)
  */
 const CDP_SCROLL_DELIVERY_EPSILON_PX = 1;
+
+/**
+ * internal #403 — how long the page's main frame is given to see the CDP wheel, from when the verdict is asked,
+ * before it counts as never seen (a frame of another site took it, or the observer's world is gone). Headless
+ * Chrome 157 scrolled 19–34 ms after the dispatch was sent (dev/403-cdp-wheel-spike M2); how late a headed
+ * page sees it is unmeasured, but it moved 1.3–3.1 ms after the dispatch's reply (the same spike, win2 section).
+ */
+export const CDP_WHEEL_SEEN_MS = 250;
+/**
+ * internal #403 — after the first move, how long to wait for that scroll to end when no `scrollend` comes, so a
+ * smooth scroll does not run on into the next call. A CDP wheel the browser scrolls itself moves in one step and
+ * ends at once, smooth scrolling on or off (win2, dev/403-cdp-wheel-spike M2). A page that cancels the wheel and
+ * animates it itself (Lenis, locomotive-scroll) keeps moving 730–910 ms (dev/980-hw, the no-sign-in substitute),
+ * past this wait: the verdict reads only the first move's direction, so the answer stands, but a call made at
+ * once after may see the tail of that animation as its own move.
+ */
+export const CDP_WHEEL_SETTLE_MS = 300;
+/**
+ * internal #403 — how long after the page saw the wheel a first move is waited for; bounds "nothing moved" (at
+ * the end, or the page cancelled the wheel and did not move). Timed from the wheel's own arrival, so a page
+ * slow to see it is not cut short (gate 2 on #981). Every page measured headed moved within ~5 ms of the
+ * dispatch's reply, the ones that animate the wheel themselves included (first move −2..+4.5 ms, page clock,
+ * win2 dev/980-hw b79e5740). With 800 ms the replies that ended on nothing moved took ~1.06–1.26 s in all
+ * (dev/980-hw X11).
+ */
+export const CDP_WHEEL_MAX_MS = 300;
 
 /**
  * ADR-018 Phase 4 — Tier 3 PostMessage settle delay (ms) before reading
@@ -296,7 +431,8 @@ export const WHEEL_DELTA_PER_NOTCH = 120;
  */
 export type InputDestination =
   | { kind: "uia"; hwnd: bigint }
-  | { kind: "cdp"; tabId: string; nodeId?: number }
+  /** `frame`: the Chromium window the tab was found in (internal #403: where a caller's point is mapped from). */
+  | { kind: "cdp"; tabId: string; nodeId?: number; frame?: bigint }
   | { kind: "hwnd"; hwnd: bigint }
   | { kind: "unresolved"; reason: string };
 
@@ -335,17 +471,55 @@ export interface WheelParams {
   direction: "up" | "down" | "left" | "right";
   notch: number;
   /**
-   * Optional viewport-relative CSS px coordinates for Tier 2 CDP dispatch.
-   * CDP `Input.dispatchMouseEvent({type:'mouseWheel'})` requires `(x,y)` but
-   * routes the wheel to the tab (not the point) — so for Phase 3 these are
-   * a hint only; viewport center is used when omitted. Tier 1 (UIA) and
-   * Tier 4 (legacy SendInput) ignore both fields.
-   *
-   * Phase 3 / ADR §7 OQ6 carry-over: per-element CDP coords land in a future
-   * phase (e.g. `scroll(action='to_element', selector=...)` Tier 2 path).
+   * Optional viewport-relative CSS px coordinates for Tier 2 CDP dispatch. Chromium hit-tests a CDP
+   * `mouseWheel` at `(x,y)` and scrolls the scroller under it (measured: internal dev/403-cdp-wheel-spike
+   * M1, two side-by-side containers; an earlier comment here said it went to the tab, not the point).
+   * Viewport center is used when omitted. Tier 1 (UIA) and Tier 4 (legacy SendInput) ignore both fields.
    */
   x?: number;
   y?: number;
+  /**
+   * internal #403 — the caller's point, in screen px, and the Chromium window it was given for (the CDP road's
+   * frame; on the window road, internal #404, the destination hwnd, which is not read there). The CDP road
+   * maps it into the viewport and sends the wheel there (`viewportPointOf`); when it cannot, the wheel goes to
+   * the centre and the outcome's `pointNotUsed` says why. Takes precedence over `x`/`y`.
+   */
+  at?: { screenX: number; screenY: number; frame: bigint };
+  /**
+   * internal #404 — on the window road, told after each read of the point whether the caller's point (`at`) was
+   * not the one used, and why (`undefined`: it was). The last call stands. A callback rather than an outcome field
+   * because that road also ends in `null` (nothing observed), and the caller still has to say where the wheel went.
+   */
+  onPointNotUsed?: (why: PointNotUsed | undefined) => void;
+}
+
+/**
+ * internal #403 — the caller's point mapped into the viewport's CSS px, or why it was not: "off" when it is not on
+ * the frame's page surface now (the tab strip, the address bar, a DevTools pane, outside the window), "unreadable"
+ * when the surface or the viewport cannot be read or do not agree. The mapping is (screen − the surface's origin)
+ * × the viewport's CSS width over the surface's physical width, which carries the monitor's scale and the page
+ * zoom alike. The surface is picked with the viewport's physical size as the hint, as the click road does, so a
+ * side panel with its own page window is not taken for the page. A pinch-zoomed page, or one whose viewport does
+ * not fill the surface (DevTools' device emulation), is "unreadable": the mapping would land elsewhere.
+ */
+function viewportPointOf(
+  at: NonNullable<WheelParams["at"]>,
+  view: { innerWidth?: number; innerHeight?: number; devicePixelRatio?: number; pinchScale?: number },
+): { x: number; y: number } | { why: "off" | "unreadable" } {
+  const { innerWidth: w, innerHeight: h, devicePixelRatio: dpr } = view;
+  if (!w || !h || !dpr) return { why: "unreadable" };
+  if (view.pinchScale !== undefined && Math.abs(view.pinchScale - 1) > 0.001) return { why: "unreadable" };
+  let surface;
+  try {
+    surface = resolvePageSurface(at.frame, wheelPointDeps.surface, { width: Math.round(w * dpr), height: Math.round(h * dpr) });
+  } catch {
+    return { why: "unreadable" };
+  }
+  if (surface.kind !== "surface") return { why: "unreadable" };
+  const r = surface.rect;
+  if (r.width <= 0 || r.height <= 0 || Math.abs(r.width - w * dpr) > 2 || Math.abs(r.height - h * dpr) > 2) return { why: "unreadable" };
+  if (at.screenX < r.x || at.screenY < r.y || at.screenX >= r.x + r.width || at.screenY >= r.y + r.height) return { why: "off" };
+  return { x: Math.floor((at.screenX - r.x) * w / r.width), y: Math.floor((at.screenY - r.y) * h / r.height) };
 }
 
 /**
@@ -366,6 +540,11 @@ export interface WheelParams {
 export interface DispatchOutcome {
   scrolled: boolean;
   channel: Channel;
+  /**
+   * internal #403 — the CDP road was given the caller's point (`WheelParams.at`) and sent the wheel at the
+   * page's centre instead: "off" the page surface, or "unreadable". Absent when the point was used or none given.
+   */
+  pointNotUsed?: PointNotUsed;
   /**
    * ADR §2.6.2 reason value. Phase 1b emits `'delivered_via_uia'`, Phase 3
    * adds `'delivered_via_cdp'`, Phase 4 adds `'delivered_via_postmessage'`;
@@ -405,6 +584,13 @@ export interface DispatchOutcome {
     | "delivered_via_postmessage"
     | "pixel_delta_observed"
     | "target_unreachable"
+    // internal #403 — the CDP road, with `scrolled: false`; mouse.ts answers `unverifiable` for both.
+    // The page's own handler took the wheel (preventDefault) and nothing on the path moved.
+    | "page_handled_wheel"
+    // The wheel was sent, but nothing that can scroll on that axis is on the path the browser hit (a
+    // closed shadow root, a page that moves by transform, a frame of another site), or the wheel was
+    // never seen by the page's main frame; and the document did not move.
+    | "hit_path_unobservable"
     | null;
   /**
    * ADR-019 MVP-1 (Stage 1) — additive observation telemetry. Populated
@@ -417,6 +603,24 @@ export interface DispatchOutcome {
    * the envelope hint, ADR-018 §2.6 reference, ADR-019 §2.1) bit-equal.
    */
   observation?: VisualMotionObservation;
+  /**
+   * ADR-040 PR ② (internal #396) — set with `scrolled: false` when the destination is a Chromium window
+   * whose page is visible nowhere a posted wheel could reach: Chromium sends the wheel to the window under
+   * its point, so posting would scroll the window in front. Nothing was posted.
+   */
+  pageNotVisible?: { frame: bigint; why: "covered" | "minimized" | "cloaked" | "no_page_window" };
+  /**
+   * internal #403 — the CDP road with `scrolled: true` when nothing moved because every scroller on the path
+   * the browser hit already stood at its end the way the wheel turns ("already-at-boundary is success").
+   */
+  atEnd?: boolean;
+  /**
+   * internal #403 — the CDP road with `scrolled: false, reason: "target_unreachable"`: the wheel WAS sent and
+   * nothing was seen moving. "room_not_moved": the scroller nearest the point on the path the browser hit could
+   * still move that way and did not. "document_still": the path could not be read, and the document did not move.
+   * Without it, `null` from the CDP road means the wheel was not sent.
+   */
+  sentNotMoved?: "room_not_moved" | "document_still";
 }
 
 /**
@@ -779,40 +983,83 @@ export async function resolveInputDestination(
 /**
  * ADR §2.1 D1 Tier 2 — auto-promote a Chrome/Edge HWND to a CDP destination
  * when a CDP session is reachable on the configured port. Returns `null` when
- * the gate fails (non-Chromium-top-level class) OR when the CDP probe fails
- * (browser not running with `--remote-debugging-port`, no tabs, network error)
+ * the gate fails (non-Chromium-top-level class), when the CDP probe fails
+ * (browser not running with `--remote-debugging-port`, no tabs, network error),
+ * or when the tab the window shows cannot be named (ADR-040 PR ③, below)
  * — caller then falls back to `{kind:'hwnd'}` and tries Tier 1 UIA.
  *
  * **The class name is passed in by the caller** (already known from
  * `ResolvedWindow.className` or `enumWindowsInZOrder()`'s record) so this
- * function does NOT re-enumerate windows. Total syscall budget per call is
- * **zero on the gate-miss path** and **one HTTP round-trip** on the gate-hit
- * path. (Opus Round 1 P2 — earlier shape redundantly called
- * `enumWindowsInZOrder` here, doubling the syscall cost per scroll.)
+ * function does NOT re-enumerate windows. Total budget per call is **zero on
+ * the gate-miss path**; on the gate-hit path, one HTTP round-trip plus the
+ * browser's process id the first time (see below). (Opus Round 1 P2 — earlier
+ * shape redundantly called `enumWindowsInZOrder` here, doubling the syscall
+ * cost per scroll.)
  *
- * Phase 3 picks the first listed tab as the destination — matching
- * `resolveTab(null, port)` semantics in `cdp-bridge.ts`. A future phase may
- * thread a focused-tab hint via the foreground HWND → tab mapping (ADR §7
- * OQ-Electron carry-over).
+ * ADR-040 PR ③ (internal #319 item 2, the rest) — the tab is the one this frame shows (`tabOfFrame`): the
+ * frame has a page surface, the tab is in the browser window at the frame's rect, and it is visible. Before,
+ * the port's default tab was taken whatever window was asked, and a wheel for the window behind scrolled
+ * the one in front and answered delivered_via_cdp (win2, #965 W2/W4). When no such tab can be named —
+ * covered, minimized, two maximized windows with the same title, a read that failed — this answers null and
+ * the wheel takes the window road, which points at the frame's own visible page or sends none (PR ②).
+ *
+ * internal #319 item 2 — only for a window of the browser on the CDP port: win2 scrolled Edge's page (Edge
+ * on 9222) with `hwnd:<a Chrome window>`. A window whose process is known not to be that browser's is not
+ * promoted. Cost on the gate-hit path: `/json/list`, the browser's process id (cached per port, read again
+ * when the window's process differs from it), one browser-endpoint call per page tab for its window, and
+ * the visibilityState of the tabs at the frame's rect whose title the frame shows (one, or two when two
+ * windows there show the same title).
  *
  * Exported for unit testing.
  */
 export async function resolveCdpDestinationForHwnd(
-  _hwnd: bigint,
+  hwnd: bigint,
   className: string | null,
-): Promise<{ kind: "cdp"; tabId: string } | null> {
+): Promise<{ kind: "cdp"; tabId: string; frame: bigint } | null> {
   if (className !== CHROMIUM_TOP_LEVEL_CLASS) {
     return null;
   }
   try {
     const port = getCdpPort();
     const tabs = await listTabsLight(port);
-    const firstPage = tabs[0];
-    if (!firstPage) return null;
-    return { kind: "cdp", tabId: firstPage.id };
+    // internal #398 — an undocked DevTools window shows DevTools' front end, which is not a tab, so the
+    // wheel must not go to the page it inspects. That window takes the wheel itself (gate 2 on #968).
+    if (isUndockedDevToolsTitle(getWindowTitleW(hwnd))) return null;
+    // Another browser's window is not this browser's tab (internal #319 item 2).
+    const windowPid = getWindowProcessId(hwnd);
+    if (windowPid !== 0) {
+      const browserPid = await browserPidFor(port, windowPid);
+      if (browserPid !== undefined && windowPid !== browserPid) return null;
+    }
+    const shown = await tabOfFrame(hwnd, tabs, tabOfFrameDeps);
+    return shown.kind === "tab" ? { kind: "cdp", tabId: shown.tabId, frame: hwnd } : null;
   } catch {
     return null;
   }
+}
+
+
+/**
+ * The CDP browser's process id on `port`, or undefined when it cannot be read. Cached per port: the
+ * browser's process does not change while it serves the port, and it is read again when a window's
+ * process differs from the cached one (the browser may have been restarted, or it is another app).
+ */
+const browserPidByPort = new Map<number, number>();
+async function browserPidFor(port: number, windowPid: number): Promise<number | undefined> {
+  const cached = browserPidByPort.get(port);
+  if (cached !== undefined && cached === windowPid) return cached;
+  try {
+    const pid = await getBrowserProcessId(port);
+    browserPidByPort.set(port, pid);
+    return pid;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Test seam: forget the cached browser process ids. */
+export function _resetBrowserPidCacheForTest(): void {
+  browserPidByPort.clear();
 }
 
 // ─── Runtime guard (ADR §4 Phase 1 deliverable) ──────────────────────────────
@@ -1229,10 +1476,29 @@ function buildObservationChain(
 export async function postWheelToHwnd(
   hwnd: bigint,
   params: WheelParams,
+  /** A point read earlier (before Tier 1), used only when this call's own read keeps the caller's point. */
+  earlierPagePoint?: WheelPagePoint,
 ): Promise<DispatchOutcome | null> {
   const postMessage = nativeWin32?.win32PostMessage;
   const getScrollInfo = nativeWin32?.win32GetScrollInfo;
-  if (typeof postMessage !== "function") return null;
+  // internal #404 — nothing is posted on these nulls, so no point note may say where a wheel went (codex on #982).
+  const notPosted = (): null => { params.onPointNotUsed?.(undefined); return null; };
+  if (typeof postMessage !== "function") return notPosted();
+  // ADR-040 PR ② (internal #396) — a Chromium window takes a posted wheel at its point, not at the
+  // window it is posted to: every post carries a point where this window's page is visible, or none is sent.
+  // internal #409 — a point placed with the contents area's windows is read again with them (gate 2 on #986).
+  const readNow = pagePointOrKeep(hwnd, params.at, earlierPagePoint?.kind === "point" ? earlierPagePoint.inContents : undefined);
+  const pagePoint = readNow.kind === "keep" && earlierPagePoint?.kind === "point" ? earlierPagePoint : readNow;
+  tellPointUse(params, pagePoint);
+  if (pagePoint.kind === "not_visible") {
+    return {
+      scrolled: false,
+      channel: "postmessage",
+      reason: "target_unreachable",
+      pageNotVisible: { frame: pagePoint.frame, why: pagePoint.why },
+    };
+  }
+  const pageLParam = pagePoint.kind === "point" ? makeScreenLParam(pagePoint.point.x, pagePoint.point.y) : undefined;
   try {
     // ADR-018 Phase 5+N — WM_MOUSEWHEEL propagation is upward-only (Microsoft
     // Learn / DefWindowProc). For MDI / OLE apps that host the scrollable
@@ -1296,7 +1562,9 @@ export async function postWheelToHwnd(
     // versions reject wheels whose lParam falls outside the recipient's
     // client area (web research, 2026-05-15).
     const rect = getWindowRectByHwnd(effectiveHwnd);
-    const lParam = rect !== null
+    const lParam = pageLParam !== undefined
+      ? pageLParam
+      : rect !== null
       ? makeScreenLParam(
           Math.round(rect.x + rect.width / 2),
           Math.round(rect.y + rect.height / 2),
@@ -1523,7 +1791,7 @@ export async function postWheelToHwnd(
     // ever posted. Surface as null so the caller emits `target_unreachable`
     // rather than claiming a false-positive delivery from the mixed-version
     // observation-API-missing branch below (Opus PR #305 Round 3 P2-1).
-    if (!postedAny) return null;
+    if (!postedAny) return notPosted();
 
     await new Promise((r) => setTimeout(r, POSTMESSAGE_SETTLE_MS));
 
@@ -1727,7 +1995,9 @@ export async function postWheelToHwnd(
     if (!moved && retryCouldFire && !leafActed) {
       const inputRect = getWindowRectByHwnd(hwnd);
       const inputLParam =
-        inputRect !== null
+        pageLParam !== undefined
+          ? pageLParam
+          : inputRect !== null
           ? makeScreenLParam(
               Math.round(inputRect.x + inputRect.width / 2),
               Math.round(inputRect.y + inputRect.height / 2),
@@ -1829,6 +2099,32 @@ export async function dispatchScrollWheel(
     // If a future design wants `'uia'` to be UIA-only (no Tier 3 fall-back),
     // split this branch. As of Phase 4 the dormant branch matches `'hwnd'`
     // semantics. (Opus PR #305 Round 1 P2-3.)
+    //
+    // ADR-040 PR ③ — a Chromium window whose page is not visible gets no Tier 1 either. Its page keeps the
+    // UIA ScrollPercent it had when last shown, and applies SetScrollPercent(that + one step) as an absolute
+    // position: win2 (dev/adr-040-pr3) saw a covered page jump from the bottom to 521 on a down, from 0 to 173
+    // on an up, and a minimized one from 0 to 15645, each answered "pre/post percent unchanged" — the same as a
+    // page already at its end — so the refusal below said nothing was scrolled while the page had moved.
+    // The same reading as Tier 3's, so a page visible anywhere still gets Tier 1 as before.
+    const pagePoint = await placedPagePoint(dest.hwnd, params.at);
+    if (pagePoint.kind === "not_visible") {
+      return {
+        scrolled: false,
+        channel: "postmessage",
+        reason: "target_unreachable",
+        pageNotVisible: { frame: pagePoint.frame, why: pagePoint.why },
+      };
+    }
+    // internal #404 — the caller pointed at a visible part of a Chromium page: post the wheel there and skip Tier 1.
+    // UIA's ScrollPattern moves only the document, whatever is under the point (win2, dev/404-window-road-point W4:
+    // a box pointed at stayed still while the document moved, and with DevTools docked it answered delivered while
+    // nothing in the page moved, W5). A posted wheel is hit-tested at its point inside the page (W3).
+    // Only when Tier 3 can post at all: a build without PostMessage keeps UIA, the one road it has (gate 2 on #982).
+    const pointedOnPage = params.at !== undefined && pagePoint.kind === "point" && pagePoint.pointNotUsed === undefined
+      && typeof nativeWin32?.win32PostMessage === "function";
+    // Told here too, since Tier 1 may answer before Tier 3 reads the point again (and Tier 3's read then replaces it).
+    tellPointUse(params, pagePoint);
+    if (!pointedOnPage) {
     try {
       // Resolve the Tier 1 native call through the tolerant `native-engine.ts`
       // loader — NOT a direct `import from "../../index.js"`, which `throw`s at
@@ -1840,10 +2136,20 @@ export async function dispatchScrollWheel(
       const scrollByWheel = nativeUia?.uiaScrollByWheelAtHwnd;
       if (typeof scrollByWheel === "function") {
         const wheelDelta = wheelDeltaForNotch(params);
+        // internal #409 — on a Chromium page, Tier 1 may move only a Document drawn in the page's own window at the
+        // point Tier 3 would post to. Searched over the whole frame, it took the New Tab page's customize button or the
+        // PDF viewer's thumbnails first, and answered delivered while the page stayed still (win2, dev/409-spike). When
+        // none is there it answers ok:false, and Tier 3 posts to the page as below. Only when the window named is the
+        // frame: a page or DevTools window named by its own handle keeps the search it had.
         const result = (await scrollByWheel({
           hwnd: dest.hwnd.toString(),
           wheelDeltaY: wheelDelta.y,
           wheelDeltaX: wheelDelta.x,
+          ...(pagePoint.kind === "point" && pagePoint.frame === dest.hwnd && {
+            pageWindows: pagePoint.pageWindows.map((h) => h.toString()),
+            pointX: pagePoint.point.x,
+            pointY: pagePoint.point.y,
+          }),
         })) ?? { ok: false, scrolled: false };
         // ADR-035 Phase 1 — recorded from the RESULT, not before the call: the
         // native side returns `ok:false` without ever reaching
@@ -1867,6 +2173,7 @@ export async function dispatchScrollWheel(
     } catch {
       // Tier 1 native crash → fall through to Tier 3 (best-effort).
     }
+    }
     // ADR-018 Phase 4 — Tier 3 PostMessage fall-through. Covers Word `_WwG`,
     // Excel cell area, Explorer ListView, and other destinations that have a
     // resolvable HWND but no ScrollPattern. `postWheelToHwnd` returns null on
@@ -1874,27 +2181,42 @@ export async function dispatchScrollWheel(
     // caller (`mouse.ts:scrollHandler`) reads `dest.kind === 'hwnd'` AND
     // dispatcher null → emits `target_unreachable` per ADR §2.6.2 path-(b)
     // and does NOT fall through to Tier 4 SendInput.
-    return await postWheelToHwnd(dest.hwnd, params);
+    // The point is read again there: the window can move or be covered while Tier 1 is awaited (gate 2).
+    // When that read cannot be taken, the point found before Tier 1 stands (gate 2 on #971).
+    return await postWheelToHwnd(dest.hwnd, params, pagePoint);
   }
   if (dest.kind === "cdp") {
-    // ADR-018 Phase 3 — Tier 2 CDP wheel dispatch. Pre/post observation via
-    // `readScrollPositionInTab` (document.scrollingElement); we declare
-    // `delivered_via_cdp` only when both endpoints succeed AND scrollTop /
-    // scrollLeft moved by at least CDP_SCROLL_DELIVERY_EPSILON_PX on the
-    // axis of interest. Any failure (no session, JS exception, no observable
-    // delta) returns null — caller emits `target_unreachable` per §2.6.2
-    // path-(b) because Tier 4 SendInput must not be reached for a resolved
-    // CDP destination (assertTier4Reachable throws on kind:'cdp').
+    // ADR-018 Phase 3 — Tier 2 CDP wheel dispatch. internal #403 — judged by the path the browser itself
+    // hit-tested: an observer armed before the wheel reads the wheel event's composedPath() and each element's
+    // position, and after it waits until one of them moves the way the wheel turns (`armWheelObserver`).
+    // Answers:
+    // - moved → delivered; every scroller on the path at its end that way → delivered (`atEnd`);
+    // - a scroller on the path could move that way and none did → `sentNotMoved` (not delivered);
+    // - the page's handler took the wheel, or nothing on the path scrolls → `unverifiable` reasons;
+    // - the observer could not be armed, or the main frame never saw the wheel → the document's own position
+    //   decides, as before (and "not seen" without a document move is `hit_path_unobservable`).
+    // `null` means the wheel was not sent (no CDP session, the page unreadable, the dispatch threw). Tier 4
+    // SendInput must not be reached for a resolved CDP destination (assertTier4Reachable throws on kind:'cdp').
+    let observer: Awaited<ReturnType<typeof armWheelObserver>> = null;
     try {
       const port = getCdpPort();
-      const pre = await readScrollPositionInTab(dest.tabId, port);
+      const axisIsVertical = params.direction === "up" || params.direction === "down";
+      const [pre, armed] = await Promise.all([
+        readScrollPositionInTab(dest.tabId, port),
+        armWheelObserver(axisIsVertical, dest.tabId, port),
+      ]);
+      observer = armed;
       if (pre === null) return null;
       const wheelDelta = wheelDeltaForNotch(params);
-      // CDP dispatchMouseEvent requires viewport coordinates. Phase 3 sends
-      // wheels at the viewport center; per-element coords (ADR §7 OQ6) are a
-      // future phase. The tab is the destination, not the point.
-      const cx = params.x ?? Math.floor(pre.clientWidth / 2);
-      const cy = params.y ?? Math.floor(pre.clientHeight / 2);
+      // CDP dispatchMouseEvent takes viewport CSS px, and Chromium scrolls the scroller under that point
+      // (internal dev/403-cdp-wheel-spike M1). internal #403 — the caller's point when one was given and it
+      // maps onto the page; otherwise the viewport's centre, as before, and the outcome says why.
+      const mapped = params.at !== undefined ? viewportPointOf(params.at, pre) : undefined;
+      const atPoint = mapped !== undefined && "x" in mapped ? mapped : undefined;
+      const pointNotUsed = mapped !== undefined && "why" in mapped ? mapped.why : undefined;
+      const cx = atPoint?.x ?? params.x ?? Math.floor(pre.clientWidth / 2);
+      const cy = atPoint?.y ?? params.y ?? Math.floor(pre.clientHeight / 2);
+      const sign: 1 | -1 = params.direction === "down" || params.direction === "right" ? 1 : -1;
       // Recorded AFTER the await for the same reason as Tier 1: the helper
       // resolves the tab and opens a session first, and either can fail — the
       // surrounding catch turns that into a plain `null` outcome, so an event
@@ -1909,27 +2231,57 @@ export async function dispatchScrollWheel(
         port,
       );
       logDispatchSink({ sink: "cdp", tool: "scroll", targetHwnd: null, tier: "2" });
+      const sent = { channel: "cdp" as const, ...(pointNotUsed !== undefined && { pointNotUsed }) };
+      let verdict = observer !== null ? await observer.verdict(sign, CDP_WHEEL_SEEN_MS, CDP_WHEEL_SETTLE_MS, CDP_WHEEL_MAX_MS) : null;
+      // internal #431 — sideways on Windows, a scroller had room and nothing moved: there an earlier wheel past an
+      // edge leaves Chrome's overscroll back/forward gesture taking every wheel until the pointer moves. The pointer
+      // is moved off the page (dispatchPointerAwayInTab) and the wheel sent once more, judged by a fresh observer.
+      // Only then, so a scroll that moves never moves the pointer; only on Windows, where the gesture was measured
+      // (elsewhere a scroll that lands late would be sent twice). When the pointer could not be moved, no second wheel
+      // went out and the first verdict stands. When the second wheel went out (or may have) and cannot be judged,
+      // the document's own position decides below, as for an unarmed observer: pre was read before both wheels.
+      if (wheelRetryDeps.platform() === "win32" && !axisIsVertical && verdict !== null && verdict.seen && verdict.moved === undefined
+        && !verdict.defaultPrevented && verdict.under === "room") {
+        let away = false;
+        try {
+          await observer?.release();
+          observer = null;
+          await dispatchPointerAwayInTab(dest.tabId, port);
+          away = true;
+        } catch { /* nothing more was sent: the first verdict stands */ }
+        if (away) {
+          try {
+            observer = await armWheelObserver(axisIsVertical, dest.tabId, port);
+            await dispatchWheelInTab(wheelDelta.x, wheelDelta.y, cx, cy, dest.tabId, port);
+            verdict = observer !== null ? await observer.verdict(sign, CDP_WHEEL_SEEN_MS, CDP_WHEEL_SETTLE_MS, CDP_WHEEL_MAX_MS) : null;
+          } catch {
+            verdict = null;
+          }
+        }
+      }
+      if (verdict !== null && verdict.seen) {
+        if (verdict.moved !== undefined) return { scrolled: true, reason: "delivered_via_cdp", ...sent };
+        if (verdict.defaultPrevented) return { scrolled: false, reason: "page_handled_wheel", ...sent };
+        if (verdict.under === "room") return { scrolled: false, reason: "target_unreachable", sentNotMoved: "room_not_moved", ...sent };
+        if (verdict.under === "end") return { scrolled: true, reason: "delivered_via_cdp", atEnd: true, ...sent };
+        return { scrolled: false, reason: "hit_path_unobservable", ...sent };
+      }
+      // No observer, or the main frame never saw the wheel: the document's own position, as before.
       // Settle: CDP wheel handling is synchronous on the renderer side but
       // scrollTop reflects the layout-flushed value. A tiny yield is enough
       // to land on the post-frame state without burning latency.
       await new Promise((r) => setTimeout(r, 16));
       const post = await readScrollPositionInTab(dest.tabId, port);
-      if (post === null) return null;
-      const axisIsVertical =
-        params.direction === "up" || params.direction === "down";
-      const observedDelta = axisIsVertical
+      const observedDelta = post === null ? 0 : axisIsVertical
         ? Math.abs(post.scrollTop - pre.scrollTop)
         : Math.abs(post.scrollLeft - pre.scrollLeft);
-      if (observedDelta < CDP_SCROLL_DELIVERY_EPSILON_PX) {
-        return null;
-      }
-      return {
-        scrolled: true,
-        channel: "cdp",
-        reason: "delivered_via_cdp",
-      };
+      if (observedDelta >= CDP_SCROLL_DELIVERY_EPSILON_PX) return { scrolled: true, reason: "delivered_via_cdp", ...sent };
+      if (verdict !== null) return { scrolled: false, reason: "hit_path_unobservable", ...sent };
+      return { scrolled: false, reason: "target_unreachable", sentNotMoved: "document_still", ...sent };
     } catch {
       return null;
+    } finally {
+      await observer?.release();
     }
   }
   // unresolved → caller handles (Tier 4 SendInput fall-through)

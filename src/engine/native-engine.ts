@@ -219,6 +219,10 @@ export interface NativeWin32 {
   win32GetProcessCommandLine?(pid: number): string[] | null;
   /** internal #247: whether the OS froze the process; null when it cannot be read. */
   win32ProcessIsFrozen?(pid: number): boolean | null;
+  /** internal #250: a window's AppUserModelID property; null when it has none. */
+  win32GetWindowAppUserModelId?(hwnd: bigint): string | null;
+  /** internal #250: a process's AppUserModelID; null when it is not a packaged app or cannot be opened. */
+  win32GetProcessAppUserModelId?(pid: number): string | null;
   win32GetScrollInfo?(hwnd: bigint, axis: string): NativeScrollInfo | null;
   win32PostMessage?(hwnd: bigint, msg: number, wParam: bigint, lParam: bigint): boolean;
   win32GetFocus?(): bigint | null;
@@ -438,7 +442,19 @@ export interface NativeUia {
     hwnd: string;
     wheelDeltaY: number;
     wheelDeltaX: number;
+    /**
+     * internal #409 — a Chromium page's own windows and the screen point (physical px) inside one of them. Given,
+     * only a Document drawn in one of these windows that holds the point is scrolled, and none answers ok:false.
+     */
+    pageWindows?: string[];
+    pointX?: number;
+    pointY?: number;
   }): Promise<NativeScrollResult>;
+  /**
+   * internal #409 — the windows the Documents inside a Chromium frame's contents area (`MultiContentsView`) are drawn
+   * in, or null when the frame has none in its UIA tree (an older Chromium, Electron) or it cannot be read.
+   */
+  uiaPageWindowsInContents?(frame: string): Promise<string[] | null>;
   /**
    * ADR-019 MVP-1 (Stage 1) — read-only `ScrollPercent` observation. Walks
    * UIA ancestors then DFS subtree to find a ScrollPattern whose requested
@@ -456,6 +472,8 @@ export interface NativeUia {
   ): Promise<Record<string, boolean>>;
   /** internal #227 — the selected tab of a Windows Terminal window, or null. */
   uiaGetSelectedTab?(hwnd: string): Promise<NativeSelectedTab | null>;
+  /** internal #370 — focus WT's one pane of the selected tab: "focused" | "tab_changed" | "foreground_moved" | "not_focused". */
+  wtFocusTerminalPane?(hwnd: string, timeoutMs: number, expectedTab?: string | null): Promise<string>;
   /** internal #216 — whether a classic call is still running (`uia-client-scope.ts`). */
   uiaClassicInUse?(): boolean;
 }
@@ -874,7 +892,7 @@ export interface NativeExcel {
     moduleName: string,
     code: string,
   ): void;
-  excelMacroRun?(sessionId: number, macroName: string): void;
+  excelMacroRun?(sessionId: number, macroName: string, timeoutMs?: number): string | null;
 
   // Registry inspection (read-only)
   excelCheckAccessVbom?(): NativeExcelAccessVbomStatus;

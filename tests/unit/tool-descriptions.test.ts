@@ -45,8 +45,9 @@ const MAX_CHARS_OVERRIDES: Record<string, number> = {
   // recently PR #293 expanded action='raw' with empirical amount-vs-scroll-
   // distance data and Phase 3 adds Tier 2 CDP semantics. Future phases (4: Tier
   // 3 PostMessage, 5: SSOT unification) will append more action notes, so the
-  // override sits at 3000 with a comfortable buffer above the current ~2741.
-  scroll: 3000,
+  // override sat at 3000 above ~2741. internal #326 (PR #915) added the capture/read foreground codes
+  // and stop reasons: ~3,400 now, so the cap is 3600. This test is not in CI (internal #359).
+  scroll: 3600,
   // `keyboard` is the type / press / sequence dispatcher, and its description is
   // the only place an MCP client learns the destination rule: windowTitle or
   // hwnd is required, blank counts as neither, '@active' is the explicit way to
@@ -55,8 +56,9 @@ const MAX_CHARS_OVERRIDES: Record<string, number> = {
   // guaranteed DestinationRequired round-trip, which is what this text exists to
   // prevent. It sat at 2487 of 2500 before that rule landed — 99.5% of the cap —
   // so stating it at all needed room. Trimmed as far as it goes without dropping
-  // guidance (~2824); the override sits at 3000 with a small buffer.
-  keyboard: 3000,
+  // guidance (~2824); the override sat at 3000 with a small buffer. Later refusals used the buffer up
+  // (exactly 3000 before internal #380 added WindowBlockedByDialog next to WindowOnOtherDesktop: 3,055).
+  keyboard: 3200,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -1,8 +1,10 @@
 import { describe, it, expect } from "vitest";
 import {
   SessionRegistry,
+  targetSessionKey,
   type SessionCreateOpts,
 } from "../../src/engine/world-graph/session-registry.js";
+import { targetKeyFromSpec } from "../../src/engine/vision-gpu/ocr-adapter.js";
 
 function makeOpts(overrides: Partial<SessionCreateOpts> = {}): SessionCreateOpts {
   return {
@@ -36,6 +38,38 @@ describe("SessionRegistry — key resolution", () => {
     const r = new SessionRegistry();
     expect(r.resolveKey({})).toBe("window:__default__");
     expect(r.resolveKey(undefined)).toBe("window:__default__");
+  });
+});
+
+describe("SessionRegistry — one session per window, however the handle is spelled (internal #215)", () => {
+  it("keys a hex and a decimal spelling of one handle alike, in decimal", () => {
+    const r = new SessionRegistry();
+    expect(r.resolveKey({ hwnd: "0x1F4" })).toBe("window:500");
+    expect(r.resolveKey({ hwnd: "500" })).toBe("window:500");
+    expect(r.getOrCreate(r.resolveKey({ hwnd: "0x1F4" }), makeOpts()))
+      .toBe(r.getOrCreate(r.resolveKey({ hwnd: "500" }), makeOpts()));
+  });
+
+  it("keys every spelling BigInt reads as the one window (gate 2 on #917)", () => {
+    const r = new SessionRegistry();
+    for (const hwnd of ["0x1f4", "0X1F4", " 500 ", "0o764", "0b111110100"]) {
+      expect(r.resolveKey({ hwnd })).toBe("window:500");
+    }
+    expect(r.resolveKey({ hwnd: "0x1F4", windowTitle: "App" })).toBe("window:500");
+  });
+
+  it("keys the visual lanes alike (one rule: targetSessionKey)", () => {
+    const r = new SessionRegistry();
+    for (const target of [{ hwnd: "0x1F4" }, { hwnd: "-1", windowTitle: "X" }, { tabId: "t" }, {}]) {
+      expect(targetSessionKey(target)).toBe(r.resolveKey(target));
+    }
+    expect(targetKeyFromSpec({ hwnd: "0x1F4" })).toBe("window:500");
+    expect(targetKeyFromSpec({ hwnd: "-1", windowTitle: "X" })).toBe("title:X");
+  });
+
+  it("still keys an unusable handle by its spelling when nothing else aims", () => {
+    const r = new SessionRegistry();
+    expect(r.resolveKey({ hwnd: "A" })).toBe("window:A");
   });
 });
 
@@ -95,6 +129,62 @@ describe("SessionRegistry — viewId index", () => {
     // Old viewId evicted from index (bounded growth)
     expect(r.getByViewId("view-first")).toBeUndefined();
     expect(r.getByViewId("view-second")).toBe(s);
+  });
+});
+
+describe("SessionRegistry — replaced viewIds (internal #361)", () => {
+  it("knows a viewId a later discover of a live session replaced", () => {
+    const r = new SessionRegistry();
+    const key = r.resolveKey({ hwnd: "1" });
+    r.getOrCreate(key, makeOpts());
+    r.replaceViewId(undefined, "view-first", key);
+    r.replaceViewId("view-first", "view-second", key);
+    expect(r.isReplacedViewId("view-first")).toBe(true);
+    expect(r.isReplacedViewId("view-second")).toBe(false);
+    expect(r.isReplacedViewId("never-seen")).toBe(false);
+  });
+
+  it("forgets it when its session is evicted", () => {
+    let now = 1000;
+    const r = new SessionRegistry();
+    const key = r.resolveKey({ hwnd: "1" });
+    r.getOrCreate(key, makeOpts({ nowFn: () => now }));
+    r.replaceViewId(undefined, "view-first", key);
+    r.replaceViewId("view-first", "view-second", key);
+    now = 2200;
+    r.evictStale(1000, () => now);
+    expect(r.isReplacedViewId("view-first")).toBe(false);
+    // A new session for the same target does not bring it back.
+    r.getOrCreate(key, makeOpts({ nowFn: () => now }));
+    expect(r.isReplacedViewId("view-first")).toBe(false);
+  });
+
+  it("does not retire a view whose session is gone when the replacement lands (gate 2 on #938)", () => {
+    let now = 1000;
+    const r = new SessionRegistry();
+    const key = r.resolveKey({ hwnd: "1" });
+    r.getOrCreate(key, makeOpts({ nowFn: () => now }));
+    r.replaceViewId(undefined, "view-first", key);
+    now = 2200;
+    r.evictStale(1000, () => now); // evicted while a see() was reading
+    r.replaceViewId("view-first", "view-second", key); // that see() lands
+    expect(r.getByViewId("view-first")).toBeUndefined();
+    r.getOrCreate(key, makeOpts({ nowFn: () => now }));
+    expect(r.isReplacedViewId("view-first")).toBe(false);
+  });
+
+  it("keeps at most MAX_RETIRED_VIEW_IDS, dropping the oldest", () => {
+    const r = new SessionRegistry();
+    const key = r.resolveKey({ hwnd: "1" });
+    r.getOrCreate(key, makeOpts());
+    const n = SessionRegistry.MAX_RETIRED_VIEW_IDS;
+    r.replaceViewId(undefined, "v0", key);
+    for (let i = 1; i <= n + 1; i++) r.replaceViewId(`v${i - 1}`, `v${i}`, key);
+    // v0..v(n) were replaced: n+1 of them, so v0 fell out of the bound.
+    expect(r.isReplacedViewId("v0")).toBe(false);
+    expect(r.isReplacedViewId("v1")).toBe(true);
+    expect(r.isReplacedViewId(`v${n}`)).toBe(true);
+    expect(r.isReplacedViewId(`v${n + 1}`)).toBe(false);
   });
 });
 

@@ -76,9 +76,20 @@ export interface UiEntityCandidate {
    * The resolver merges these into UiEntity.locator.
    */
   locator?: import("../world-graph/types.js").EntityLocator;
-  /** Observed role; resolver normalises to "button"|"textbox"|"link"|"menuitem"|"label"|"unknown". */
+  /** Observed role; resolver normalises to "button"|"textbox"|"link"|"menuitem"|"listitem"|"label"|"unknown". */
   role?: string;
   label?: string;
+  /**
+   * internal #293 — `label` was not the element's own name: its UIA Name is empty and the label is the text
+   * laid out beside it (a WPF `Label.Target`). It names the field for a reader and a `query`; the element is
+   * still addressed by its AutomationId.
+   */
+  labelInferred?: boolean;
+  /**
+   * internal #420 — the words of the control's row added to `label` to tell controls with the same name apart
+   * ("Delete — Beta"). A `query` matches the label without them, the control's own name.
+   */
+  labelContext?: string;
   value?: string;
   rect?: Rect;
   /**
@@ -90,13 +101,12 @@ export interface UiEntityCandidate {
    * line anyone reads before deciding whether a provider may advertise `select`, and it told them
    * the resolver already does it. Nothing in the tree does.
    *
-   * **`"select"` IS NOT IN THIS UNION, AND `desktop_act` REFUSES THAT ACTION BECAUSE OF IT.** The
-   * refusal lives in `guarded-touch.ts` (`offersAction`), and a cell reads THIS DECLARATION rather
-   * than the six functions that fill it. Widening the union is therefore half of what supporting a
-   * new verb takes; the other half is an arm in `desktop-executor.ts`, which today lets everything
-   * that is not `type`/`setValue` fall through to a click.
+   * **`"select"` is carried only by a UIA collection item (ListItem, DataItem, TreeItem) that exposes
+   * SelectionItemPattern** (internal #233 PR2). `guarded-touch.ts` (`offersAction`) accepts the verb
+   * only there, and hands it to the executor as the click a collection item already takes to its
+   * select road (#819: SelectionItem.Select, never Invoke). Every other target refuses it.
    */
-  actionability: Array<"click" | "invoke" | "type" | "read">;
+  actionability: Array<"click" | "invoke" | "type" | "select" | "read">;
   /**
    * UIA control type (e.g. "Button", "ListItem", "CheckBox"). Populated only
    * by the UIA provider; absent for CDP / visual_gpu / OCR / SOM lanes.

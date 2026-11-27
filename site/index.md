@@ -23,7 +23,7 @@ This project is exploring how LLM agents can interact with changing interfaces i
 
 For the public site, it is better to say this plainly:
 
-> **Windows 10 and 11 only. macOS and Linux are not supported.**
+> **Windows 10 and 11. On Apple Silicon Macs (macOS 14 or later), a limited preview with four tools — see [macOS (preview)](https://github.com/Harusame64/desktop-touch-mcp#macos-preview). Linux is not supported.**
 
 ### CTA ideas
 
@@ -58,8 +58,8 @@ The deeper question behind it is:
 
 For the public-facing site, the simplest honest message is:
 
-- Windows 10 and 11
-- Windows-only by design — it drives the desktop through Win32, UI Automation, and Chrome DevTools Protocol
+- Windows 10 and 11 — the full toolset, driving the desktop through Win32, UI Automation, and Chrome DevTools Protocol
+- macOS 14 or later on Apple Silicon — a limited preview with four tools (`desktop_state`, `desktop_discover`, `desktop_act`, `screenshot`)
 - examples and setup flow are written for Windows-first local usage
 
 ---
@@ -72,7 +72,7 @@ If you want to try the project first, the shortest path is:
 npx -y @harusame64/desktop-touch-mcp
 ```
 
-On first run, the launcher downloads the matching Windows runtime from GitHub Releases,
+On first run, the launcher downloads the runtime for your system (Windows, or the macOS preview) from GitHub Releases,
 verifies it, and caches it locally.
 
 If you want ready-to-paste client config examples, add a dedicated setup page:
@@ -86,7 +86,7 @@ If you want ready-to-paste client config examples, add a dedicated setup page:
 Stable enough for daily work, and still moving.
 
 - **In daily use** — 32 tools, a native Rust engine, and regular releases; used every day to drive real Windows applications — Notepad, Excel, Chrome, Windows Terminal, and whatever else is on the machine
-- **Evolving release to release** — discover-then-act targeting, browser semantic targeting, Key Locker, and multi-monitor capture keep gaining capability; each release notes what changed for you
+- **Evolving release to release** — discover-then-act targeting, browser semantic targeting, Key Locker, typing into Windows Terminal and Word, and the macOS preview keep gaining capability; each release notes what changed for you (see the [latest release](https://github.com/Harusame64/desktop-touch-mcp/releases/latest))
 - **Evaluation still open** — systematic benchmarking of the ideas behind the design is still being built out, and the evaluation plan is public rather than implied
 
 ---
@@ -94,6 +94,10 @@ Stable enough for daily work, and still moving.
 ## Milestones
 
 As the project evolves, we document major architectural shifts and milestones here.
+
+### v2: A Sense of Touch
+The 2.x series gives the agent something like sensory nerves. Before an act, `desktop_act` checks whether the target can still be touched and refuses under a named `reason` instead of guessing (2.0), and reads UI Automation deep enough to reach browsers, Electron apps and Word (2.1). When something cannot be touched, it says so: a suspended app's last frame, a covered window and a truncated list are no longer reported as seen (2.2). After an act, it reports what happened, including "the press may already have happened", and `browser_click` checks which window would take the click before moving the cursor (2.3). A touch that would miss is refused with nothing done: typing that would not land, a paste into the wrong Windows Terminal tab, and a scroll or click that would reach DevTools or a side panel instead of the page (2.4).
+- [Read the v2 Milestone Article](./articles/v2-milestone.html) · [v2.0.0 release notes](https://github.com/Harusame64/desktop-touch-mcp/releases/tag/v2.0.0)
 
 ### v1.16: Scrolling That Reaches WebView Apps, and Means What It Says
 Apps built with Tauri, Electron, WebView2 and CEF host their page inside nested child windows, often in a separate process, so the wheel went to the outer window, which ignored it — `scroll` reported success and nothing moved. It now finds the window that actually receives the wheel, with no per-framework configuration, and never searches outside the window you targeted. One `amount` unit also finally means one wheel notch on every path: on windows that expose no scroll position it had been sending a fortieth of a notch, so the default `amount:3` moved about seven pixels and looked broken. Ten notches now move roughly one screenful — the exact distance is still the app's own decision, as it is for a real mouse. And on windows that draw their own scrollbar, `scroll` compares the window's pixels before and after, so a call can report `delivered` instead of always coming back `unverifiable`. The `amount` change is breaking: divide any value you had inflated to compensate by 40.
@@ -251,7 +255,7 @@ show how a conventional loop differs from an uncertainty-aware one.
 
 ### Client setup
 
-Copy-paste configuration examples for Claude, GitHub Copilot CLI, VS Code / Copilot Chat, OpenAI Codex, ChatGPT Developer mode, and Gemini CLI.
+Copy-paste configuration examples for Claude, GitHub Copilot CLI, VS Code / Copilot Chat, OpenAI Codex, ChatGPT Developer mode, Cursor, and Gemini CLI.
 
 ### RPG explainer
 

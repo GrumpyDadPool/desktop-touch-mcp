@@ -449,6 +449,24 @@ describe("title-bar buttons are named (2026-10-04)", () => {
   it("names the close button instead of leaving it nameless", () => {
     const close: any = { id: "a.0.5", rootKey: "R", elementKey: "K", depth: 1, role: "AXButton", subrole: "AXCloseButton", actions: ["AXPress"], valueSettable: false, childCount: 0 };
     expect(toCandidate(close, 7, "W", 1).label).toBe("Close window");
+    // internal #264: in an app running in Japanese macOS names it; that name comes first, the English beside it.
+    expect(toCandidate({ ...close, roleDescription: "閉じるボタン" }, 7, "W", 1).label).toBe("閉じるボタン (Close window)");
+  });
+  // Gate 2 on #911.
+  it("keeps the English alone where macOS names it in English, or not at all", () => {
+    const close: any = { id: "a.0.5", rootKey: "R", elementKey: "K", depth: 1, role: "AXButton", subrole: "AXCloseButton", actions: ["AXPress"], valueSettable: false, childCount: 0 };
+    expect(toCandidate({ ...close, roleDescription: "close button" }, 7, "W", 1).label).toBe("Close window");
+    expect(toCandidate({ ...close, roleDescription: "Close Button" }, 7, "W", 1).label).toBe("Close window");
+    expect(toCandidate({ ...close, roleDescription: "" }, 7, "W", 1).label).toBe("Close window");
+    expect(toCandidate({ ...close, roleDescription: "  " }, 7, "W", 1).label).toBe("Close window");
+    const min = { ...close, subrole: "AXMinimizeButton" };
+    expect(toCandidate({ ...min, roleDescription: "しまうボタン" }, 7, "W", 1).label).toBe("しまうボタン (Minimize window)");
+    expect(toCandidate({ ...min, roleDescription: "minimize button" }, 7, "W", 1).label).toBe("Minimize window");
+  });
+  it("names it without changing what it is: the digest does not follow the language", () => {
+    const close: any = { id: "a.0.5", rootKey: "R", elementKey: "K", depth: 1, role: "AXButton", subrole: "AXCloseButton", actions: ["AXPress"], valueSettable: false, childCount: 0 };
+    const plain = toCandidate(close, 7, "W", 1);
+    expect(toCandidate({ ...close, roleDescription: "閉じるボタン" }, 7, "W", 1).digest).toBe(plain.digest);
   });
 });
 
@@ -474,6 +492,48 @@ describe("text field values for discover (dogfood 2026-10-04)", () => {
     const notes: any = { warnings: [] };
     await readMacAxCandidates({ listWindows: vi.fn(() => []), getFocus: vi.fn(async () => ({ pid: 7 })), axTree: vi.fn(async () => tree([field({ role: "AXTextField", subrole: "AXSecureTextField", value: "hunter2" })])), now: () => 1 } as any, undefined, notes);
     expect(JSON.stringify(notes)).not.toContain("hunter2");
+  });
+});
+
+describe("a checkbox, radio button or pop-up says its state (internal #262)", () => {
+  const tree = (elements: any[]) => ({ pid: 7, elements, truncated: false, selfReference: false, displayAsleep: false, elapsedMs: 1 });
+  const ctl = (id: string, role: string, title: string, value: string): any =>
+    ({ id, rootKey: "R", elementKey: `K${id}`, depth: 1, role, title, value, actions: ["AXPress"], valueSettable: false, childCount: 0 });
+  it("records the state as the value, as Safari's web checkbox, select and radios read (2026-10-05 / 11-10)", async () => {
+    const notes: any = { warnings: [] };
+    const cs = await readMacAxCandidates({ listWindows: vi.fn(() => []), getFocus: vi.fn(async () => ({ pid: 7 })), axTree: vi.fn(async () => tree([
+      ctl("a.0.1", "AXCheckBox", "同意", "1"),
+      ctl("a.0.2", "AXPopUpButton", "色", "緑"),
+      ctl("a.0.3", "AXRadioButton", "大", "0"),
+      ctl("a.0.4", "AXButton", "送信", "x"),
+    ])), now: () => 1 } as any, undefined, notes);
+    const by = (label: string) => `ent_${cs.find((c) => c.label === label)!.digest}`;
+    expect(notes.values).toEqual({ [by("同意")]: "1", [by("色")]: "緑", [by("大")]: "0" });
+  });
+  it("says a toggle's boolean answer as 1/0, and a disclosure triangle's state too (gate 2 on #926)", async () => {
+    const notes: any = { warnings: [] };
+    const cs = await readMacAxCandidates({ listWindows: vi.fn(() => []), getFocus: vi.fn(async () => ({ pid: 7 })), axTree: vi.fn(async () => tree([
+      ctl("a.0.1", "AXCheckBox", "Wi-Fi", "true"),
+      ctl("a.0.2", "AXRadioButton", "Off", "false"),
+      ctl("a.0.3", "AXDisclosureTriangle", "詳細", "1"),
+      ctl("a.0.4", "AXPopUpButton", "名前", "true"),
+    ])), now: () => 1 } as any, undefined, notes);
+    const by = (label: string) => `ent_${cs.find((c) => c.label === label)!.digest}`;
+    // A pop-up's text is what it shows, even "true": only a toggle's boolean is rewritten.
+    expect(notes.values).toEqual({ [by("Wi-Fi")]: "1", [by("Off")]: "0", [by("詳細")]: "1", [by("名前")]: "true" });
+  });
+  it("marks a pop-up whose shown text was cut, rather than giving no value and no sign", async () => {
+    const notes: any = { warnings: [] };
+    const cs = await readMacAxCandidates({ listWindows: vi.fn(() => []), getFocus: vi.fn(async () => ({ pid: 7 })), axTree: vi.fn(async () => tree([
+      { ...ctl("a.0.1", "AXPopUpButton", "パス", "x".repeat(2000)), valueTruncated: true },
+    ])), now: () => 1 } as any, undefined, notes);
+    expect(notes.values).toBeUndefined();
+    expect(notes.truncated).toEqual([`ent_${cs[0]!.digest}`]);
+  });
+  it("keeps the identity when the state changes, so a lease survives ticking the box", () => {
+    const off = toCandidate(ctl("a.0.1", "AXCheckBox", "同意", "0"), 7, "w", 1);
+    const on = toCandidate(ctl("a.0.1", "AXCheckBox", "同意", "1"), 7, "w", 1);
+    expect(on.digest).toBe(off.digest);
   });
 });
 
@@ -507,5 +567,50 @@ describe("sheet warnings follow the target window (2026-10-04)", () => {
       axTree: vi.fn(async () => ({ pid: 7, elements: [sheet], truncated: false, selfReference: false, displayAsleep: false, elapsedMs: 1 })), now: () => 1 } as any, { windowTitle: "my doc" }, notes);
     // No sheet warning; the tree holds nothing under "My doc", which the read says (internal #257).
     expect(notes.warnings).toEqual(["title_matches_nothing_readable"]);
+  });
+});
+
+// internal #256: a Finder name cell takes a value write, but only the window changes — the file
+// keeps its name. Measured on macOS 27.2 (2026-11-09): the cell carries AXFilename and AXURL, its
+// AXValue is settable, and AXConfirm after the write renames nothing either. Finder's rename
+// editor (Return on a selected row) carries no AXFilename, and a write there plus Return renames.
+describe("a text field that stands for a file (internal #256)", () => {
+  const nameCell = el({
+    role: "AXTextField", valueSettable: true, namesFile: true, value: "dummy-a.txt",
+    actions: ["AXOpen", "AXShowMenu", "AXConfirm"],
+  });
+  const renameEditor = el({ id: "a.0.2", role: "AXTextField", valueSettable: true, value: "dummy-a.txt" });
+
+  it("is a label read by its file name, and offers no type", () => {
+    expect(roleOf(nameCell)).toBe("label");
+    expect(actionabilityOf(nameCell)).toEqual(["read"]);
+    expect(isCandidate(nameCell)).toBe(true);
+    const c = toCandidate(nameCell, 7, "Win", 1000);
+    expect(c.role).toBe("label");
+    expect(c.label).toBe("dummy-a.txt");
+    expect(c.actionability).toEqual(["read"]);
+  });
+
+  it("refuses type and setValue with action_not_offered and writes nothing; the rename editor still types", async () => {
+    const exec = vi.fn(async () => "ax" as const);
+    const { DesktopFacade } = await import("../../src/tools/desktop.js");
+    const f = new DesktopFacade(
+      async () => [toCandidate(nameCell, 7, "Win", Date.now()), toCandidate(renameEditor, 7, "Win", Date.now())] as any,
+      { executorFn: exec },
+    );
+    const see = await f.see({ target: { windowTitle: "Win" } });
+    const cell = see.entities.find((e) => e.role === "label")!;
+    const editor = see.entities.find((e) => e.role === "textbox")!;
+    expect(cell.primaryAction).toBe("read");
+    expect((await f.touch({ lease: cell.lease, action: "type", text: "renamed-b.txt" })).reason).toBe("action_not_offered");
+    expect((await f.touch({ lease: cell.lease, action: "setValue", text: "renamed-b.txt" })).reason).toBe("action_not_offered");
+    expect(exec).not.toHaveBeenCalled();
+    expect((await f.touch({ lease: editor.lease, action: "type", text: "renamed-b.txt" })).ok).toBe(true);
+    expect(exec).toHaveBeenCalledTimes(1);
+  });
+
+  it("a plain settable text field without namesFile is still a textbox that types", () => {
+    expect(roleOf(renameEditor)).toBe("textbox");
+    expect(actionabilityOf(renameEditor)).toEqual(["type"]);
   });
 });

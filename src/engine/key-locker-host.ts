@@ -44,7 +44,7 @@ import { registerExcludedPid, unregisterExcludedPid } from "./tool-exclusion.js"
 export const HELPER_EXE = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "bin", "key-locker.exe");
 
 /** Wire protocol version the MCP understands; must match the helper's `hello.v`. */
-export const KEY_LOCKER_PROTOCOL_VERSION = "2";
+export const KEY_LOCKER_PROTOCOL_VERSION = "4";
 
 export type KeyLockerErrorCode =
   | "KeyLockerSpawnFailed"
@@ -101,6 +101,8 @@ export interface LockerReply {
   captured?: boolean;
   /** `capture` only: whether the locker's in-process DPAPI round-trip verified. */
   rt?: boolean;
+  /** `capture` only (internal #338): the dialog closed itself at its deadline with nothing entered. */
+  timedOut?: boolean;
   /** `inject` only: whether the secret was typed (after a passing re-verify). */
   injected?: boolean;
   /** `inject` only: whether the injection-instant re-verify passed. */
@@ -136,7 +138,9 @@ export interface InjectTarget {
   submit?: boolean;
   /** fill_once (PR #806): write only while the console has echo OFF (a real password read); else the
    *  locker aborts `echo_on`. A staged `Read-Host` / `set /p` prompt echoes, and the secret would be
-   *  readable back from the pane. */
+   *  readable back from the pane. It also requires a process on the console to be waiting on the
+   *  ssh / sudo / su / doas there, else `other_reader` (internal #333: a background ssh leaves echo off
+   *  while the shell's own `Read-Host` reads). */
   requireEchoOff?: boolean;
 }
 
@@ -155,7 +159,13 @@ export type InjectAbortCode =
   | "no_secret" | "bad_target" | "executor_failed"
   // PR #806: a fill_once write (`requireEchoOff`) found the console ECHOING input — a staged prompt, not a
   // real password read. Nothing was written.
-  | "echo_on";
+  | "echo_on"
+  // internal #333: a fill_once write found nothing on the console waiting on an ssh / sudo / su / doas there
+  // — e.g. the shell's Read-Host behind a background ssh. Nothing was written.
+  | "other_reader"
+  // internal #335: the console was in selection mode (it holds input while a selection lasts). Nothing was
+  // written. Applies to every inject, not only fill_once.
+  | "console_selecting";
 
 /** `inject` result: verified+injected, or a typed abort code. */
 export type InjectClientResult =
@@ -167,8 +177,12 @@ export type MintTicketResult =
   | { ok: true; ticket: string; pipe: string }
   | { ok: false; code: "no_secret" };
 
-/** W-3.5 `prompt` verb — which secret-free backstop dialog to show. */
-export type PromptKind = "confirm" | "offer";
+/** W-3.5 `prompt` verb — which secret-free backstop dialog to show. `fill_kept` (internal #281, protocol
+ *  "3"): the one-click confirm before a kept fill_once tag is filled. */
+export type PromptKind = "confirm" | "offer" | "fill_kept";
+/** The kept-tag confirm's choice: fill the kept secret, fill it and stop asking for this tag in this terminal
+ *  (the dialog's "always" checkbox, user request 2026-10-30), or cancel (fail-closed). */
+export type FillKeptChoice = "fill" | "fill_always" | "cancel" | "timed_out";
 /** The MATCH-backstop choice: fill the stored secret, or decline and type it by hand (fail-closed). */
 export type ConfirmChoice = "autofill" | "type_it";
 /** The NO-MATCH save choice (structurally the capture-loop `SaveChoice`). */
@@ -179,7 +193,8 @@ export type PromptChoice = ConfirmChoice | OfferChoice;
 
 const INJECT_ABORT_CODES: readonly InjectAbortCode[] = [
   "target_mismatch", "target_gone", "not_foreground", "target_multiplexed",
-  "no_secret", "bad_target", "executor_failed", "echo_on",
+  "no_secret", "bad_target", "executor_failed", "echo_on", "other_reader",
+  "console_selecting",
 ];
 
 /** Map a wire `e` string onto a known abort code so `InjectClientResult.code` never lies. */
@@ -194,7 +209,12 @@ const DEFAULT_CONNECT_BACKOFF_MS = 100;
 const HELLO_TIMEOUT_MS = 5_000;
 const REQUEST_TIMEOUT_MS = 10_000;
 // `capture` blocks on human dialog input, so it gets a far longer budget than control verbs.
-const CAPTURE_TIMEOUT_MS = 180_000;
+export const CAPTURE_TIMEOUT_MS = 180_000;
+/** internal #338: every dialog frame carries `deadline` = the send time + this, and the helper closes the window
+ *  by then (Program.cs DialogDeadline) — counted from the SEND, so a request queued behind another open locker
+ *  window still closes inside CAPTURE_TIMEOUT_MS (review of #890). */
+export const DIALOG_CLOSE_MS = 170_000;
+const dialogDeadline = (): number => Date.now() + DIALOG_CLOSE_MS;
 
 const delay = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
@@ -210,6 +230,12 @@ export class KeyLockerHost {
   private disposed = false;
   private disposing = false;
   private excludedPid = 0;
+  /**
+   * Whether the process we spawned has exited (Node saw its `exit`). Read before any kill: a PID of a
+   * process that exited may already belong to another one, and `taskkill /T /F` would take that tree
+   * down (gate 2 on #959). False in test seams (killPid 0 there anyway).
+   */
+  childExited: () => boolean = () => false;
 
   private constructor(
     private readonly socket: net.Socket,
@@ -236,6 +262,14 @@ export class KeyLockerHost {
     this.disposed = true;
     this.releaseExclusion();
     this.failAllPending(new KeyLockerError("KeyLockerPipeUnavailable", "pipe closed"));
+    // internal #329: the pipe can drop while the helper still runs (a socket error), holding whatever it
+    // captured. Nothing can reach it now, so it is ended here — only while it is still our child.
+    if (!this.disposing && this.killPid > 0 && !this.childExited()) killTree(this.killPid);
+  }
+
+  /** False once the pipe has closed or `dispose()` began: this helper process (and its memory) is gone. */
+  get alive(): boolean {
+    return !this.disposed && !this.disposing;
   }
 
   /** Un-exclude the locker PID exactly once (idempotent across close + dispose). */
@@ -299,6 +333,7 @@ export class KeyLockerHost {
       try {
         const host = await KeyLockerHost.handshake(socket, killPid, deadline);
         host.excludedPid = child.pid;
+        host.childExited = () => state.helperDied;
         return host;
       } catch (e) {
         try { socket.destroy(); } catch { /* ignore */ }
@@ -308,8 +343,9 @@ export class KeyLockerHost {
       // ANY startup failure must un-exclude + kill the child — including the alive-but-slow
       // timeout path (helper still running), which would otherwise orphan a key-locker.exe
       // holding its pipe (e.g. first-run AV scan of the exe).
+      // Not once Node saw it exit: its PID may already be another process's (gate 2 on #959).
       unregisterExcludedPid(child.pid);
-      killTree(killPid);
+      if (!state.helperDied) killTree(killPid);
       throw e;
     }
   }
@@ -441,19 +477,24 @@ export class KeyLockerHost {
    * `dialog` (optional, secret-free) tells the user what the entry is for: `label` names the target
    * (a binding's display URI, or the locker console a `fill_once` writes into); `note` is the assistant's
    * stated reason, which the dialog marks as the assistant's words; `purpose: "fill_once"` makes it a
-   * one-time entry, held in the helper's memory only (never written to store.json). Without `label` the dialog falls back to the opaque key, as before; an
+   * one-time entry, held in the helper's memory only (never written to store.json); `purpose: "pending"`
+   * (internal #342) holds it in memory until {@link persist} writes it on [Save]. Any other purpose writes
+   * store.json at once. Without `label` the dialog falls back to the opaque key, as before; an
    * older locker ignores the extra fields.
    */
   async capture(
     key: string,
-    dialog?: { label?: string; note?: string; purpose?: "save" | "fill_once" },
-  ): Promise<{ captured: boolean; rt: boolean }> {
+    dialog?: { label?: string; note?: string; purpose?: "save" | "fill_once" | "pending"; tag?: string },
+  ): Promise<{ captured: boolean; rt: boolean; timedOut?: true }> {
     const extra: Record<string, unknown> = {};
     if (dialog?.label !== undefined) extra.label = dialog.label;
     if (dialog?.note !== undefined) extra.note = dialog.note;
     if (dialog?.purpose !== undefined) extra.purpose = dialog.purpose;
-    const reply = await this.request("capture", key, CAPTURE_TIMEOUT_MS, extra);
-    return { captured: reply.captured === true, rt: reply.rt === true };
+    // internal #281: a fill_once whose secret is kept under a tag for the pane's life — the dialog says so.
+    if (dialog?.tag !== undefined) extra.tag = dialog.tag;
+    const reply = await this.request("capture", key, CAPTURE_TIMEOUT_MS, { ...extra, deadline: dialogDeadline() });
+    // internal #338: the dialog closed itself at its deadline with nothing entered (before this budget ends).
+    return { captured: reply.captured === true, rt: reply.rt === true, ...(reply.timedOut === true && { timedOut: true as const }) };
   }
 
   /**
@@ -469,15 +510,32 @@ export class KeyLockerHost {
    */
   async prompt(kind: "confirm", label: string): Promise<ConfirmChoice>;
   async prompt(kind: "offer", label: string): Promise<OfferChoice>;
-  async prompt(kind: PromptKind, label: string): Promise<PromptChoice> {
+  async prompt(kind: Exclude<PromptKind, "fill_kept">, label: string): Promise<PromptChoice> {
     const failClosed: PromptChoice = kind === "confirm" ? "type_it" : "not_now";
     const valid: readonly PromptChoice[] = kind === "confirm" ? ["autofill", "type_it"] : ["save", "not_now", "never"];
     try {
-      const reply = await this.request("prompt", undefined, CAPTURE_TIMEOUT_MS, { kind, label });
+      const reply = await this.request("prompt", undefined, CAPTURE_TIMEOUT_MS, { kind, label, deadline: dialogDeadline() });
       if (!reply.ok) return failClosed;
       return (valid as readonly string[]).includes(reply.r) ? (reply.r as PromptChoice) : failClosed;
     } catch {
       return failClosed; // pipe timeout / disposed / write failure — decline, never fill/save
+    }
+  }
+
+  /**
+   * internal #281: the SECRET-FREE one-click confirm before a kept fill_once tag is filled (the `prompt` verb,
+   * kind `fill_kept`). Shows the tag, the pane's locker-derived `label` and the assistant's `note` (marked as
+   * its words); carries no key and touches no store entry. FAIL-CLOSED: anything but an explicit "fill" or
+   * "fill_always" — Cancel, a dismissed window, a dialog failure, a pipe error, an older helper's `bad_prompt` —
+   * is "cancel". (A helper that predates the checkbox never sends "fill_always"; no protocol bump.)
+   */
+  async confirmKeptFill(dialog: { label: string; note: string; tag: string }): Promise<FillKeptChoice> {
+    try {
+      const reply = await this.request("prompt", undefined, CAPTURE_TIMEOUT_MS, { kind: "fill_kept", ...dialog, deadline: dialogDeadline() });
+      // internal #338: "timed_out" = the confirm closed itself with no answer (a cancel that says why).
+      return reply.ok && (reply.r === "fill" || reply.r === "fill_always" || reply.r === "timed_out") ? reply.r : "cancel";
+    } catch {
+      return "cancel";
     }
   }
 
@@ -494,6 +552,15 @@ export class KeyLockerHost {
   }
 
   /**
+   * internal #342: write a `purpose:"pending"` capture (held in the helper's memory) to store.json — the user
+   * pressed [Save]. True when it is on disk now. (Protocol "4": an older helper is refused at hello.)
+   */
+  async persist(key: string): Promise<boolean> {
+    const reply = await this.request("persist", key);
+    return reply.ok && reply.r === "1";
+  }
+
+  /**
    * Write the secret stored under `key` into a dedicated console `target` via the console-buffer
    * injector (DF-5: AttachConsole + WriteConsoleInput), AFTER the locker re-verifies the target IDENTITY
    * at the injection instant (§2.2: HWND/consolePid, ConsoleWindowClass, titleFp — no foreground gate; the
@@ -504,6 +571,21 @@ export class KeyLockerHost {
     const reply = await this.request("inject", key, REQUEST_TIMEOUT_MS, { t: target });
     if (reply.ok) return { ok: true, verified: reply.verified === true };
     return { ok: false, code: normalizeAbort(reply.e) };
+  }
+
+  /**
+   * internal #335: every check `inject` makes, with no key and no write — fill_once asks it before its dialog,
+   * so the user does not type a password the write would refuse. Advisory: an older helper (no `probe` verb)
+   * or a pipe error answers ok, and the write checks again anyway.
+   */
+  async probe(target: InjectTarget): Promise<{ ok: true } | { ok: false; code: InjectAbortCode }> {
+    try {
+      const reply = await this.request("probe", undefined, REQUEST_TIMEOUT_MS, { t: target });
+      if (reply.ok || (reply.e ?? "").startsWith("unknown_method")) return { ok: true };
+      return { ok: false, code: normalizeAbort(reply.e) };
+    } catch {
+      return { ok: true };
+    }
   }
 
   /**
@@ -533,7 +615,7 @@ export class KeyLockerHost {
     this.releaseExclusion();
     try { this.socket.end(); this.socket.destroy(); } catch { /* ignore */ }
     this.failAllPending(new KeyLockerError("KeyLockerPipeUnavailable", "locker disposed"));
-    if (this.killPid > 0) killTree(this.killPid);
+    if (this.killPid > 0 && !this.childExited()) killTree(this.killPid);
   }
 
   private onData(d: Buffer | string): void {

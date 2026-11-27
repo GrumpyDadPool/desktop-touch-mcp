@@ -1,6 +1,6 @@
 {
   "name": "@harusame64/desktop-touch-mcp",
-  "version": "2.3.3",
+  "version": "2.4.3",
   "mcpName": "io.github.Harusame64/desktop-touch-mcp",
   "description": "Let Claude, Cursor, or any MCP client see and operate your Windows 10/11 desktop. 32 tools for screenshots, UI Automation, Chrome CDP, keyboard/mouse, terminal, with semantic discover-then-act targeting and per-action perception guards that avoid wrong-window typing and stale-coordinate clicks.",
   "keywords": [
@@ -50,7 +50,13 @@
     "hono": "^4.13.5",
     "js-yaml": "^4.3.2",
     "ip-address": "^10.2.2",
-    "postcss": "^8.5.18"
+    "postcss": "^8.5.18",
+    "eslint": {
+      "minimatch": "^11.0.1"
+    },
+    "@typescript-eslint/typescript-estree": {
+      "minimatch": "^11.0.1"
+    }
   },
   "napi": {
     "name": "desktop-touch-engine",
@@ -93,6 +99,7 @@
     "test:watch": "vitest",
     "generate:stub-catalog": "node scripts/generate-stub-tool-catalog.mjs",
     "check:stub-catalog": "node scripts/generate-stub-tool-catalog.mjs --check",
+    "check:workflow-pwsh": "node scripts/check-workflow-pwsh.mjs",
     "check:failwith-fixtures": "node scripts/extract-failwith-shape-fixtures.mjs && git diff --exit-code tests/fixtures/failwith-callsite-shapes.json",
     "check:napi-safe": "node scripts/check-napi-safe.mjs",
     "check:native-types": "node scripts/check-native-types.mjs",
@@ -116,19 +123,20 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@modelcontextprotocol/sdk": "^1.32.1",
-    "@napi-rs/cli": "^3.10.9",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@napi-rs/cli": "^3.10.12",
     "@nut-tree-fork/nut-js": "^4.2.6",
-    "@types/node": "^26.6.5",
+    "@types/node": "^26.6.6",
     "@types/ws": "^8.18.2",
-    "eslint": "^10.13.0",
-    "fast-check": "^4.10.2",
-    "globals": "^17.13.0",
+    "eslint": "^10.15.0",
+    "fast-check": "^4.10.3",
+    "globals": "^17.14.0",
+    "js-yaml": "^4.3.2",
     "sharp": "^0.35.5",
     "typescript": "^6.0.2",
-    "typescript-eslint": "^8.72.0",
-    "vitest": "^5.0.5",
-    "ws": "^8.22.0",
+    "typescript-eslint": "^8.73.0",
+    "vitest": "^5.1.1",
+    "ws": "^8.23.0",
     "zod": "^4.6.7"
   }
 }

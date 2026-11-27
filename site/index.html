@@ -58,8 +58,8 @@
         <div class="section-stack">
           <section class="section-card">
             <span class="label warm">Current scope</span>
-            <h2>Windows 10 and 11. Not multi-OS.</h2>
-            <p>This is a <strong>Windows-only</strong> project: it drives the desktop through Win32, Windows UI Automation, and Chrome DevTools Protocol, so the examples, screenshots, and client setup flow are all Windows-first. macOS and Linux are not supported.</p>
+            <h2>Windows 10 and 11, with a small macOS preview.</h2>
+            <p>The full toolset is for <strong>Windows</strong>: it drives the desktop through Win32, Windows UI Automation, and Chrome DevTools Protocol, so the examples, screenshots, and client setup flow are all Windows-first. On Apple Silicon Macs (macOS 14 or later), the same <code>npx</code> command starts a <strong>limited preview with four tools</strong> — <code>desktop_state</code>, <code>desktop_discover</code>, <code>desktop_act</code> and <code>screenshot</code> — that works through macOS Accessibility (<a href="https://github.com/Harusame64/desktop-touch-mcp#macos-preview">setup</a>). Linux is not supported.</p>
           </section>
 
           <section class="section-card">
@@ -77,7 +77,7 @@
             <p>The quickest way to install and launch the runtime is:</p>
             <pre>npx -y @harusame64/desktop-touch-mcp</pre>
             <p>
-              On first run, the launcher downloads the matching Windows runtime from GitHub Releases,
+              On first run, the launcher downloads the runtime for your system (Windows, or the macOS preview) from GitHub Releases,
               verifies it, and caches it locally.
             </p>
             <div class="hero-actions">
@@ -92,7 +92,7 @@
             <h2>Stable enough for daily work, and still moving.</h2>
             <div class="three-up">
               <div class="mini-card"><h3>In daily use</h3><p>32 tools, a native Rust engine, and regular releases. The project is used every day to drive real Windows applications — Notepad, Excel, Chrome, Windows Terminal, and whatever else is on the machine.</p></div>
-              <div class="mini-card"><h3>Evolving release to release</h3><p>The newer surfaces — discover-then-act targeting, browser semantic targeting, Key Locker, multi-monitor capture — keep gaining capability. Each release notes what changed for you.</p></div>
+              <div class="mini-card"><h3>Evolving release to release</h3><p>The newer surfaces — discover-then-act targeting, browser semantic targeting, Key Locker, typing into Windows Terminal and Word, the macOS preview — keep gaining capability. Each release notes what changed for you: see the <a href="https://github.com/Harusame64/desktop-touch-mcp/releases/latest">latest release</a>.</p></div>
               <div class="mini-card"><h3>Evaluation still open</h3><p>Systematic benchmarking of the ideas behind the design is still being built out. The evaluation plan is public rather than implied.</p></div>
             </div>
           </section>
@@ -102,6 +102,10 @@
             <h2>Project Milestones</h2>
             <p>As the project evolves, we document major architectural shifts and milestones here.</p>
             <div class="three-up">
+              <a class="mini-card" href="./articles/v2-milestone.html">
+                <h3>v2: A Sense of Touch</h3>
+                <p>The 2.x series gives the agent something like sensory nerves. Before an act, <code>desktop_act</code> checks whether the target can still be touched and refuses under a named <code>reason</code> instead of guessing (2.0), and reads UI Automation deep enough to reach browsers, Electron apps and Word (2.1). When something cannot be touched, it says so: a suspended app's last frame, a covered window and a truncated list are no longer reported as seen (2.2). After an act, it reports what happened, including "the press may already have happened", and <code>browser_click</code> checks which window would take the click before moving the cursor (2.3). A touch that would miss is refused with nothing done: typing that would not land, a paste into the wrong Windows Terminal tab, and a scroll or click that would reach DevTools or a side panel instead of the page (2.4).</p>
+              </a>
               <a class="mini-card" href="https://github.com/Harusame64/desktop-touch-mcp/releases/tag/v1.16.0">
                 <h3>v1.16: Scrolling That Reaches WebView Apps, and Means What It Says</h3>
                 <p>Apps built with Tauri, Electron, WebView2 and CEF host their page inside nested child windows, often in a separate process, so the wheel went to the outer window, which ignored it — <code>scroll</code> reported success and nothing moved. It now finds the window that actually receives the wheel, with no per-framework configuration, and never searches outside the window you targeted. One <code>amount</code> unit also finally means one wheel notch on every path: on windows that expose no scroll position it had been sending a fortieth of a notch, so the default <code>amount:3</code> moved about seven pixels and looked broken. Ten notches now move roughly one screenful — the exact distance is still the app's own decision, as it is for a real mouse. And on windows that draw their own scrollbar, <code>scroll</code> compares the window's pixels before and after, so a call can report <code>delivered</code> instead of always coming back <code>unverifiable</code>. The <code>amount</code> change is breaking: divide any value you had inflated to compensate by 40.</p>
@@ -250,12 +254,13 @@ act</pre></div>
             <span class="label warm">Explore</span>
             <h2>Where to go next</h2>
             <div class="three-up">
+              <a class="mini-card" href="./articles/v2-milestone.html"><h3>v2 Milestone</h3><p>A sense of touch: checking whether a target can be touched, saying when it cannot, and reporting what touching it was like.</p></a>
               <a class="mini-card" href="./articles/v1.10-milestone.html"><h3>v1.10 Milestone</h3><p>Targeting by meaning and confirming in one call: browser semantic targeting, and a visual-only act that returns a changed-region crop plus next-target preview.</p></a>
               <a class="mini-card" href="./articles/reactive-perception-graph.html"><h3>RPG explainer</h3><p>A diagram-heavy walkthrough of why stale assumptions matter and how RPG responds.</p></a>
               <a class="mini-card" href="./articles/beyond-coordinate-roulette.html"><h3>Beyond Coordinate Roulette</h3><p>The philosophy piece behind entity-first, meaning-first UI interaction.</p></a>
             </div>
             <div class="three-up" style="margin-top: 18px;">
-              <a class="mini-card" href="./articles/client-setup.html"><h3>Client setup</h3><p>Copy-paste config snippets for Claude, Copilot, VS Code, Codex, ChatGPT, and Gemini CLI.</p></a>
+              <a class="mini-card" href="./articles/client-setup.html"><h3>Client setup</h3><p>Copy-paste config snippets for Claude, Copilot, VS Code, Codex, ChatGPT, Cursor, and Gemini CLI.</p></a>
               <a class="mini-card" href="./articles/planned-evaluation.html"><h3>Planned evaluation</h3><p>The scenarios, metrics, and reporting format intended to validate these ideas.</p></a>
             </div>
           </section>
@@ -277,7 +282,7 @@ act</pre></div>
     <footer class="footer">
       <div class="site-shell">
         <span>Windows computer-use MCP server</span>
-        <span>&copy; <span data-year></span> desktop-touch-mcp &middot; MIT licensed</span>
+        <span>&copy; <span data-year></span> desktop-touch-mcp &middot; by <a href="https://harusame64.github.io/">Harusame64</a> &middot; MIT licensed &middot; <a href="./articles/privacy.html">Privacy</a></span>
       </div>
     </footer>
   </body>

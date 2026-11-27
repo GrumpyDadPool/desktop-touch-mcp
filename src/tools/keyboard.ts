@@ -30,13 +30,16 @@ import {
   isBgAutoEnabled,
   injectViaForegroundFlash,
   TERMINAL_WINDOW_CLASSES,
+  ctrlCNotAlone,
+  CTRL_C_ALONE_HINT,
 } from "../engine/bg-input.js";
 import { resolveBackgroundInputChannel } from "../engine/background-channel-resolver.js";
 import { getTextViaTextPattern, getTextViaValuePattern } from "../engine/uia-bridge.js";
+import { focusedControlThatTakesNoText } from "./_type-focus.js";
 import { stripAnsi } from "../engine/ansi.js";
 import { ok } from "./_types.js";
 import type { ToolResult } from "./_types.js";
-import { failWith } from "./_errors.js";
+import { failWith, failCode } from "./_errors.js";
 import { coercedBoolean, coercedBooleanWithDefault } from "./_coerce.js";
 import { withRichNarration, narrateParam, UIA_WRITE_NARRATION } from "./_narration.js";
 import { detectFocusLoss, checkForegroundOnce } from "./_focus.js";
@@ -67,9 +70,32 @@ function toResolvedDestination(
     isForeground: () => getForegroundHwnd() === resolved.hwnd,
   };
 }
+
+/**
+ * ADR-036 — the handle a keyboard call is pinned to: focus aims at it, the background path delivers
+ * to it, and the guard resolves it instead of counting windows by title.
+ *
+ * `hwnd` pins the window it names. `@active` pins the foreground window the resolver read: it is no
+ * search either, and counting windows by its title again refused it whenever another window of the
+ * same title was minimised (internal #309, measured by win2 2026-10-28: Edge shown with the same page
+ * minimised in Chrome, the foreground window chosen and the guard still at n=2). A plain
+ * `windowTitle` stays a search; see keyboard:type for why its match is not pinned.
+ */
+export function pinnedHandle(
+  hwnd: string | undefined,
+  windowTitle: string | undefined,
+  resolved: { hwnd: bigint } | null,
+): bigint | undefined {
+  if (!resolved) return undefined;
+  return hwnd !== undefined || windowTitle === "@active" ? resolved.hwnd : undefined;
+}
+
 import { resolveWindowTarget } from "./_resolve-window.js";
 import { parseWindowHandle } from "../engine/aim.js";
-import { offDesktopTarget, offDesktopFailure, type OffDesktopTarget } from "./_off-desktop.js";
+import { offDesktopFailure, type OffDesktopTarget } from "./_off-desktop.js";
+import { beforeForeground, beforePost, blockedByDialogFailure, type BlockedByDialogTarget } from "./_blocked-by-dialog.js";
+import { activeHwnd, wtAfterFocus, wtBeforeFocus, wtCheckDeps, type WtGuardRefusal } from "./_wt-foreground-paste.js";
+import { readWtTab, wtRefusalSentence, type WtTab } from "./_wt-terminal-checks.js";
 import {
   makeCommitWrapper,
   withEnvelopeIncludeForUnion,
@@ -962,7 +988,7 @@ interface VerifyDeliveryHint {
    */
   reason?: string;
   /** Send channel (matrix doc §4.2). `sendinput` is the FG sequence channel. */
-  channel?: "wm_char" | "wm_keydown" | "sendinput";
+  channel?: "wm_char" | "wm_keydown" | "sendinput" | "console_input";
   /** Suggested next path the caller can try. */
   fallback?: string;
   /**
@@ -1082,8 +1108,8 @@ export function isNonAscii(text: string): boolean {
 
 const methodParam = z.enum(["auto", "background", "foreground", "foreground_flash"]).default("auto").describe(
   "Input routing channel. " +
-  "'auto' uses background (PostMessage) when the target window is a known terminal class " +
-  "(Windows Terminal / cmd / PowerShell) OR DTM_BG_AUTO=1 is set; else foreground. Terminal " +
+  "'auto' uses background (PostMessage) when the target window is a classic console " +
+  "(cmd / PowerShell in conhost) OR DTM_BG_AUTO=1 is set; else foreground (Windows Terminal takes no background input). Terminal " +
   "auto-detect is HWND-targeted so user-side focus changes mid-stream cannot divert keystrokes (except a combo with ctrl/shift/alt, " +
   "or type with replaceAll, which 'auto' sends through the foreground). " +
   "'background' forces PostMessage-only (no focus change, fails on Chromium/IME). A key combo with ctrl, shift or alt, " +
@@ -1213,6 +1239,21 @@ interface FocusForKeyboardResult {
    * desktop. Nothing was focused: the caller refuses rather than switch the user's desktop.
    */
   offDesktop?: OffDesktopTarget;
+  /** internal #380 — the window is disabled by a dialog it opened; nothing was focused. */
+  blockedByDialog?: BlockedByDialogTarget;
+}
+
+/** internal #372 — a refused type into Windows Terminal: nothing was typed. */
+function keyboardWtFailure(r: WtGuardRefusal, windowTitle: string | undefined, extra: Record<string, unknown> = {}): ToolResult {
+  return failWith(
+    new Error(`WindowsTerminalTargetUnsafe: ${wtRefusalSentence(r.why, { tabName: r.tabName, leftInFront: r.leftInFront })}`),
+    "keyboard:type",
+    {
+      windowTitle, detail: r.why,
+      ...(r.foregroundRestored !== undefined && { foregroundRestored: r.foregroundRestored }),
+      ...extra,
+    },
+  );
 }
 
 async function focusWindowForKeyboard(
@@ -1226,6 +1267,12 @@ async function focusWindowForKeyboard(
    * (existing keyboardTypeHandler / keyboardPressHandler behaviour).
    */
   explicitHwnd?: bigint,
+  /**
+   * internal #372 — called with the window picked, before it is brought forward (or, when it is
+   * already in front, before anything else). `false` stops here: nothing is focused, and the caller
+   * says why.
+   */
+  beforeMove?: (target: { hwnd: bigint; isMinimized: boolean }) => Promise<boolean>,
 ): Promise<FocusForKeyboardResult> {
   const warnings: string[] = [];
   const homingNotes: string[] = [];
@@ -1233,6 +1280,7 @@ async function focusWindowForKeyboard(
   let forceRefused = false;
   let targetHwnd: bigint | null = null;
   let offDesktop: OffDesktopTarget | undefined;
+  let blockedByDialog: BlockedByDialogTarget | undefined;
   const needle = windowTitle.toLowerCase();
   // Match by hwnd when supplied, else fall back to title-substring.
   const matches = (w: { title: string; hwnd: bigint }): boolean =>
@@ -1262,17 +1310,28 @@ async function focusWindowForKeyboard(
     // ADR-035 Phase C-0: the stage-1 topology advisory, if the resolve above
     // raised one. Rides the same `warnings` array every caller already merges.
     appendTopologyWarnings(warnings);
-    if (active && matches(active)) {
+    // The window this call will bring forward, and its gate (`_blocked-by-dialog.ts`): another
+    // virtual desktop (internal #221), then disabled by its dialog (internal #380). Both refuse
+    // before anything is focused.
+    const activeMatch = active && matches(active) ? active : undefined;
+    const picked = activeMatch ?? windows.find(matches);
+    const gate = picked ? await beforeForeground(picked, windows, explicitHwnd === undefined ? windowTitle : undefined) : null;
+    if (gate && "blockedByDialog" in gate) {
+      blockedByDialog = gate.blockedByDialog;
+    } else if (gate && "offDesktop" in gate) {
+      offDesktop = gate.offDesktop;
+    } else if (activeMatch) {
+      const active = activeMatch;
       // Target is already in the foreground — nothing to do.
+      if (beforeMove && !(await beforeMove(active))) {
+        return { warnings, homingNotes, foregroundVerified, forceRefused, targetHwnd };
+      }
       foregroundVerified = true;
       targetHwnd = active.hwnd;
     } else {
-      const target = windows.find(matches);
-      // internal #221: bringing a window on another virtual desktop forward switches the user's
-      // desktop. Refused before anything is focused.
-      const away = target ? await offDesktopTarget(target, windows, explicitHwnd === undefined ? windowTitle : undefined) : null;
-      if (away) {
-        offDesktop = away;
+      const target = picked;
+      if (target && beforeMove && !(await beforeMove(target))) {
+        return { warnings, homingNotes, foregroundVerified, forceRefused, targetHwnd };
       } else if (target) {
         // Always verify foreground after focus so the auto-guard does not block
         // on a stale/foreground-steal-prevented SetForegroundWindow. If the first
@@ -1307,7 +1366,10 @@ async function focusWindowForKeyboard(
   } catch {
     // best-effort
   }
-  return { warnings, homingNotes, foregroundVerified, forceRefused, targetHwnd, ...(offDesktop && { offDesktop }) };
+  return {
+    warnings, homingNotes, foregroundVerified, forceRefused, targetHwnd,
+    ...(offDesktop && { offDesktop }), ...(blockedByDialog && { blockedByDialog }),
+  };
 }
 
 /**
@@ -1382,8 +1444,9 @@ export function getLeashChunkSize(): number {
  * Used by both the foreground path (after focus, with foregroundVerified=true)
  * and the BG path (Focus Leash Phase A, with foregroundVerified=true since
  * HWND-targeted WM_CHAR delivery is foreground-independent — see
- * _action-guard.ts:51-53: foregroundVerified=true only skips the foreground
- * gate, while identity/modal/dirty/focusedElement gates still run).
+ * `RunActionGuardParams.foregroundVerified`: it is read only by safe.keyboardTarget, which a lensId's
+ * lens can carry; the auto lens for keyboard has identity only, so there it changes nothing.
+ * A window its own dialog has disabled is handled where the keys are delivered (internal #380).
  *
  * Returns either a perception envelope (caller attaches to response) or a
  * pre-built failure ToolResult (caller returns directly).
@@ -1523,6 +1586,17 @@ export function resolveEffectiveInputMethod(
   return inputMethod;
 }
 
+/** internal #340: a console gets a U+0003 only as a send of its own (see bg-input `ctrlCNotAlone`). */
+function ctrlCRefusal(hwnd: bigint, text: string): ToolResult | null {
+  let cls = "";
+  try { cls = getWindowClassName(hwnd); } catch { /* gone: the post below fails on its own */ }
+  if (cls !== "ConsoleWindowClass" || !ctrlCNotAlone(text)) return null;
+  return failCode("InvalidArgs", "keyboard(action='type'): U+0003 (Ctrl+C) with other text in the same call", {
+    suggest: [CTRL_C_ALONE_HINT],
+    context: { at: text.indexOf("\u0003") },
+  });
+}
+
 export const keyboardTypeHandler = async ({
   text,
   method: inputMethod = "auto",
@@ -1621,13 +1695,14 @@ export const keyboardTypeHandler = async ({
     // not spend the one-shot approval it never got to use.
     let effectiveWindowTitle = windowTitle;
     if (fixId) {
-      const vr = validateAndPrepareFix(fixId, "keyboard");
+      const vr = validateAndPrepareFix(fixId, "keyboard", "keyboard:type");
       if (!vr.ok || !vr.fix) return failWith(new Error(vr.errorCode!), "keyboard");
       if (typeof vr.fix.args.windowTitle === "string") effectiveWindowTitle = vr.fix.args.windowTitle;
       if (typeof vr.fix.args.text === "string") effectiveText = vr.fix.args.text;
     }
 
     // Resolve hwnd / @active → effective window title (only when not using a fixId)
+    const askedTitle = effectiveWindowTitle;
     const resolvedWin = !fixId ? await resolveWindowTarget({ hwnd, windowTitle: effectiveWindowTitle }) : null;
     if (resolvedWin) effectiveWindowTitle = resolvedWin.title;
 
@@ -1642,8 +1717,12 @@ export const keyboardTypeHandler = async ({
     //
     // The pinned handle can differ from the argument: when the named window is
     // blocked by its own modal, the resolver hands back the active popup. That
-    // is the handle the keys will reach, so that is the one to pin.
-    const explicitHwnd = (hwnd !== undefined && resolvedWin) ? resolvedWin.hwnd : undefined;
+    // is the handle the keys will reach, so that is the one to pin (the reply
+    // says so: parent_disabled_prefer_popup). Kept by internal #380: a press of
+    // Escape at the owner closed its dialog this way.
+    //
+    // `@active` pins too (`pinnedHandle`): it names the foreground window, not a search.
+    const explicitHwnd = pinnedHandle(hwnd, askedTitle, resolvedWin);
 
     const resolvedDestination = toResolvedDestination(resolvedWin);
     const warnings: string[] = [...(resolvedWin?.warnings ?? [])];
@@ -1729,11 +1808,22 @@ export const keyboardTypeHandler = async ({
           { windowTitle: effectiveWindowTitle }
         );
       }
+      // internal #380: on a plain window the flash posts WM_CHAR, which went into the file-name field
+      // of the dialog that disabled the window (win2). Asked before the fix is spent; the resolver
+      // only reads. The clipboard_flash channel (Windows Terminal) takes the foreground and is asked
+      // with the off-desktop check below.
+      const channel = resolveBackgroundInputChannel(target.hwnd, {
+        allowedChannels: ["wm_char", "clipboard_flash"],
+      });
+      if (channel.kind === "wm_char") {
+        const ffBlocked = beforePost(target.hwnd);
+        if (ffBlocked) return blockedByDialogFailure("keyboard:type", ffBlocked, { lensId, extra: { method: "foreground_flash" } });
+      }
       // Past both flash refusals — the call is going ahead (ADR-038 P3).
       spendFix();
       // Lens / auto-guard: foregroundVerified=false because flash will steal
       // foreground, but it returns to original within ~80ms; downstream guards
-      // (modal/identity/dirty/focusedElement) still run.
+      // (identity; see evaluateKeyboardGuards) still run.
       const ffGuard = await evaluateKeyboardGuards({
         toolName: "keyboard:type",
         lensId,
@@ -1744,11 +1834,9 @@ export const keyboardTypeHandler = async ({
         ...(explicitHwnd !== undefined && { explicitHwnd }),
       });
       if (!ffGuard.ok) return ffGuard.errorResult;
+      const ffCtrlC = ctrlCRefusal(target.hwnd, effectiveText);
+      if (ffCtrlC !== null) return ffCtrlC;
       const ffPerception = ffGuard.perceptionEnv;
-
-      const channel = resolveBackgroundInputChannel(target.hwnd, {
-        allowedChannels: ["wm_char", "clipboard_flash"],
-      });
 
       if (channel.kind === "unsupported") {
         return failWith(
@@ -1833,12 +1921,27 @@ export const keyboardTypeHandler = async ({
       // `SendInput(Ctrl+V)` で送るべき (native scope の改修、別 follow-up PR)。
       // 当面 (本 PR scope): clipboard_flash 経路では replaceAll を **silent
       // ignore せず warning で caller に明示** (`ReplaceAllNotSupportedOnClipboardFlash`)。
-      // internal #221: the flash takes the foreground for the target — refused when it is on
-      // another virtual desktop. Placed after the unsupported and wm_char branches (wm_char posts
-      // without taking the foreground), as terminal's twin is (gate 2 on #763).
-      const ffAway = await offDesktopTarget(target, wins, explicitHwnd === undefined ? effectiveWindowTitle : undefined);
-      if (ffAway) return offDesktopFailure("keyboard:type", ffAway, { lensId, extra: { method: "foreground_flash" } });
+      // internal #221 / #380: the flash takes the foreground for the target — the foreground gate
+      // (another virtual desktop, then disabled by its dialog). Placed after the unsupported and
+      // wm_char branches (wm_char posts without taking the foreground), as terminal's twin is
+      // (gate 2 on #763).
+      const ffGate = await beforeForeground(target, wins, explicitHwnd === undefined ? effectiveWindowTitle : undefined);
+      if (ffGate && "offDesktop" in ffGate) return offDesktopFailure("keyboard:type", ffGate.offDesktop, { lensId, extra: { method: "foreground_flash" } });
+      if (ffGate && "blockedByDialog" in ffGate) return blockedByDialogFailure("keyboard:type", ffGate.blockedByDialog, { lensId, extra: { method: "foreground_flash" } });
+      // internal #372: into Windows Terminal, the flash pasted into a split tab's focused pane, an open
+      // find box, or nowhere (the Settings tab), and answered ok (win2 spike). The tab checks terminal's
+      // flash makes (internal #286) are made here too: not minimized (the flash does not restore it), one
+      // terminal pane, and the flash itself puts the focus on that tab's pane and checks it is still the
+      // tab read here.
+      const ffIsWt = canInjectViaPostMessage(channel.hwnd).reason === "wt_xaml_pipeline";
+      if (ffIsWt && target.isMinimized) {
+        return keyboardWtFailure({ why: "minimized" }, effectiveWindowTitle, { method: "foreground_flash" });
+      }
+      const ffTab = ffIsWt ? await readWtTab(channel.hwnd, wtCheckDeps()) : null;
+      if (ffTab && !ffTab.ok) return keyboardWtFailure({ why: ffTab.why, tabName: ffTab.tabName }, effectiveWindowTitle, { method: "foreground_flash" });
       const ffWarnings = [...warnings];
+      // internal #371: the own-tab check could not decide.
+      if (ffTab?.ok && ffTab.note !== undefined) ffWarnings.push(ffTab.note);
       if (replaceAll) {
         ffWarnings.push("ReplaceAllNotSupportedOnClipboardFlash");
       }
@@ -1856,12 +1959,31 @@ export const keyboardTypeHandler = async ({
         byHandle: explicitHwnd !== undefined,
         receiver: null, noReceiverWhy: "rung_has_no_receiver",
       });
+      // The window the flash is to put back, read so its failures can say whether it did (as terminal).
+      const ffPrev = ffTab?.ok ? activeHwnd() : undefined;
       const flashResult = injectViaForegroundFlash(
         channel.hwnd,
         channel.pid,
         effectiveText,
-        { pressEnter: false }, // keyboard:type は Enter 自動押下しない
+        {
+          pressEnter: false, // keyboard:type は Enter 自動押下しない
+          ...(ffTab?.ok && { focusTerminalPane: true, expectedTabRuntimeId: ffTab.tab.runtimeId }),
+        },
       );
+      if (!flashResult.ok && ffTab?.ok &&
+        (flashResult.reason === "terminal_tab_changed" || flashResult.reason === "terminal_focus_failed")) {
+        // Raised after the flash tried to put the foreground back; whether it did is read here. A read
+        // that fails, either side, is "not back" (as terminal, internal #286).
+        const now = activeHwnd();
+        const leftInFront = ffPrev === undefined || now === undefined || now !== ffPrev;
+        return keyboardWtFailure(
+          flashResult.reason === "terminal_tab_changed"
+            ? { why: "tab_changed", tabName: ffTab.tab.name, leftInFront }
+            : { why: "pane_not_focused", leftInFront },
+          effectiveWindowTitle,
+          { method: "foreground_flash", foregroundRestored: !leftInFront },
+        );
+      }
       if (!flashResult.ok) {
         // Flat context (`failWith` auto-wraps non-hoisted keys into
         // `context` — see `ROOT_HOISTED_KEYS` + the splitter at
@@ -1957,17 +2079,24 @@ export const keyboardTypeHandler = async ({
       // above raised one. Non-blocking observation — see `_resolve-log.ts`.
       appendTopologyWarnings(warnings);
       if (target) {
+        const bgCtrlC = ctrlCRefusal(target.hwnd, effectiveText);
+        if (bgCtrlC !== null) return bgCtrlC;
         const check = canInjectViaPostMessage(target.hwnd);
         // A thread with no focused window drops the characters (see `threadHasNoFocus`); the road
         // is not taken — refused below when it was asked for, the foreground road otherwise.
         const noReceiver = check.supported && threadHasNoFocus(target.hwnd);
         if (check.supported && !noReceiver) {
+          // internal #380: WM_CHAR posted to a window its dialog has disabled went into the dialog's
+          // file-name field (win2) — a window the call did not name. Asked once this road is the one
+          // that delivers: when it is not, auto falls through to the foreground road and its gate.
+          const bgBlocked = beforePost(target.hwnd);
+          if (bgBlocked) return blockedByDialogFailure("keyboard:type", bgBlocked, { lensId, extra: { method: effectiveMethod } });
           // Phase A safety: evaluate lensId / auto-guard BEFORE WM_CHAR send so
           // the BG path doesn't silently bypass guards that the foreground path
           // would have run (PR #64 Codex P1). foregroundVerified=true is the
           // semantically correct value for BG mode — HWND-targeted delivery is
           // foreground-independent, and that flag only skips the foreground
-          // gate while modal/identity/dirty/focusedElement gates still run.
+          // gate while the identity gate still runs (see evaluateKeyboardGuards).
           const bgGuard = await evaluateKeyboardGuards({
             toolName: "keyboard:type",
             lensId,
@@ -2133,7 +2262,10 @@ export const keyboardTypeHandler = async ({
           //     substring includes() would false-fail.
           let verifiedDelivery: boolean | "unverifiable" = "unverifiable";
           let verifyReason: string | undefined;
+          // internal #334: text bin/console-input.exe wrote is in the console's input — it counted it; a busy
+          // reader shows no echo, and the read-back answered "not delivered" for text that then ran (#891).
           const verifiable =
+            result.via !== "console_input" &&
             verificationNeeded &&
             baselineMarker !== null &&
             checkText.length > 0 &&
@@ -2319,8 +2451,12 @@ export const keyboardTypeHandler = async ({
           // "delivered (passed Strict check)" from "ok:true (no observation
           // path)" — the latter is the silent-success category we're hardening
           // against in issue #173.
+          // internal #334: text bin/console-input.exe wrote was counted into the console's input.
+          const viaHelper = result.via === "console_input";
           const verifyDelivery: VerifyDeliveryHint | null = verificationNeeded
-            ? verifiedDelivery === true
+            ? viaHelper
+              ? { status: "delivered", channel: "console_input" }
+              : verifiedDelivery === true
               ? {
                   status: "delivered",
                   channel: "wm_char",
@@ -2339,7 +2475,7 @@ export const keyboardTypeHandler = async ({
             ok: true,
             typed: result.sent,
             method: "background",
-            channel: "wm_char",
+            channel: viaHelper ? "console_input" : "wm_char",
             foregroundChanged: false,
             ...((bgWarnings.length > 0 || verifyDelivery) && {
               hints: {
@@ -2408,18 +2544,52 @@ export const keyboardTypeHandler = async ({
       }
     }
 
+    // internal #372: Windows Terminal takes the text through the foreground into whichever control has
+    // its focus — a split tab's other pane, an open find box — and answered ok. The checks terminal
+    // makes (`_wt-foreground-paste.ts`) are made here too, on the window focusWindowForKeyboard picks:
+    // before it is brought forward, and again right before the text (below).
+    let wtTarget: { hwnd: bigint; before: WtTab | null; prevFgHwnd: bigint | null } | undefined;
+    let wtRefusal: WtGuardRefusal | undefined;
+    const wtBeforeMove = async (w: { hwnd: bigint; isMinimized: boolean }): Promise<boolean> => {
+      // Only a window read as Windows Terminal (`wt_xaml_pipeline`: its class or its process). terminal
+      // also checks a window whose class cannot be read, since it types only into terminals; keyboard
+      // types into every kind of window, and refusing all of them on a failed read would stop it.
+      let isWt: boolean;
+      try {
+        isWt = canInjectViaPostMessage(w.hwnd).reason === "wt_xaml_pipeline";
+      } catch {
+        return true; // a failed class read is not read as WT here (above), as on every other road
+      }
+      if (!isWt) return true;
+      // focusWindowForKeyboard swallows a throw as "best effort", which would type unchecked: a throw
+      // here is a refusal instead.
+      let pre: Awaited<ReturnType<typeof wtBeforeFocus>>;
+      try {
+        pre = await wtBeforeFocus(w);
+      } catch {
+        wtRefusal = { why: "tab_unreadable" };
+        return false;
+      }
+      if (!pre.ok) { wtRefusal = pre.refusal; return false; }
+      // The window to put back is the one in front now, after the tab read (the user may have moved).
+      wtTarget = { hwnd: w.hwnd, before: pre.before, prevFgHwnd: activeHwnd() ?? null };
+      return true;
+    };
+
     // Step 1: Focus first (guard needs foreground state to be correct).
     if (effectiveWindowTitle) {
       // ADR-036 I-3: focus matches on the pinned handle when there is one.
       // Without it this step brought a same-titled SIBLING to the front, and
       // the keys landed there no matter how carefully the guard then verified
       // the window the caller actually named.
-      const fw = await focusWindowForKeyboard(effectiveWindowTitle, force, explicitHwnd);
+      const fw = await focusWindowForKeyboard(effectiveWindowTitle, force, explicitHwnd, wtBeforeMove);
+      if (wtRefusal) return keyboardWtFailure(wtRefusal, effectiveWindowTitle);
       warnings.push(...fw.warnings);
       homingNotes.push(...fw.homingNotes);
       foregroundVerified = fw.foregroundVerified;
       // internal #221: the window is on another virtual desktop — refused, nothing focused or sent.
       if (fw.offDesktop) return offDesktopFailure("keyboard:type", fw.offDesktop, { lensId });
+      if (fw.blockedByDialog) return blockedByDialogFailure("keyboard:type", fw.blockedByDialog, { lensId });
       // Issue #202: when both default and force escalation refused, surface
       // ForegroundRestricted typed code + ok:false (mirror window.ts:170-185
       // contract from PR #201). Returning ok:true with just a warning was
@@ -2453,6 +2623,8 @@ export const keyboardTypeHandler = async ({
           }
         );
       }
+      // internal #372: the window this call aimed at must be the one in front (checked again below).
+      if (wtTarget && !fw.foregroundVerified) return keyboardWtFailure({ why: "foreground_moved" }, effectiveWindowTitle);
     }
 
     // Step 2: Guard evaluation (on already-focused window).
@@ -2509,12 +2681,6 @@ export const keyboardTypeHandler = async ({
       perceptionEnv = ag.summary;
     }
 
-    // Ctrl+A to replace existing content before typing
-    if (replaceAll) {
-      const selectAll = parseKeys("ctrl+a");
-      await keyboard.pressKey(...selectAll);
-      await keyboard.releaseKey(...selectAll);
-    }
 
     // Auto-clipboard: upgrade to clipboard mode when non-ASCII content is present
     // (unless the caller opted out via forceKeystrokes). Two detectors cover two
@@ -2542,6 +2708,49 @@ export const keyboardTypeHandler = async ({
         effectiveClipboard = true;
         autoClipboardReason = "non-ASCII character detected (CJK / emoji / diacritic)";
       }
+    }
+
+    // Internal #322 — the focus is on a control that takes no text. win2 (2026-10-28, Chrome): with the
+    // focus on a page's "Close panel" button, a paste answered ok:true, typed:180 and nothing landed; a
+    // space sent there by keystroke pressed the button (win2, 2026-10-30). Calculator takes "12+3=" with
+    // the focus on the digit it last clicked (win2, #873), so the type alone cannot refuse: a keystroke
+    // text with a space or a line break is refused, as one of them would press the control; anything
+    // else goes, and the reply says the focus takes no text. A paste pressed nothing. Asked once the
+    // window is in front and the guard has passed, before Ctrl+A or any character. A read that fails or
+    // finds no focus decides nothing.
+    // internal #372: Windows Terminal — the tab is the same, WT is still in front, and the focus is on
+    // its pane. Here, after the guard and right before the text: nothing awaits between it and the
+    // first character (the focused-control read below is skipped for it).
+    if (wtTarget) {
+      const post = await wtAfterFocus(wtTarget.hwnd, wtTarget.before, wtTarget.prevFgHwnd);
+      if (!post.ok) return keyboardWtFailure(post.refusal, effectiveWindowTitle);
+      // internal #371: the own-tab check could not decide (said once, from this read: it always runs).
+      if (post.note !== undefined) warnings.push(post.note);
+    }
+
+    // Not asked for Windows Terminal once its checks passed: the focus was just put on its terminal pane,
+    // and this read awaits (up to 800 ms) between that and the text — a tab switched meanwhile would
+    // take it (gate 2 on #939).
+    const focusedType = wtTarget ? null : await focusedControlThatTakesNoText();
+    if (focusedType !== null && !effectiveClipboard && /[ \r\n]/.test(effectiveText)) {
+      return failWith(new Error("FocusedControlTakesNoText"), "keyboard:type", {
+        focusedType,
+        ...(perceptionEnv && { _perceptionForPost: perceptionEnv }),
+        ...(warnings.length > 0 && { hints: { warnings } }),
+      });
+    }
+    if (focusedType !== null) {
+      warnings.push(
+        `The keyboard focus was on a ${focusedType}, which takes no text: unless the window handles the keys itself ` +
+        "(a calculator, a page's own shortcuts), nothing was inserted. If the text belongs in a field, click it and type again.",
+      );
+    }
+
+    // Ctrl+A to replace existing content before typing
+    if (replaceAll) {
+      const selectAll = parseKeys("ctrl+a");
+      await keyboard.pressKey(...selectAll);
+      await keyboard.releaseKey(...selectAll);
     }
 
     // ADR-035 Phase 1 — the foreground path has no destination handle: the keys
@@ -2577,7 +2786,11 @@ export const keyboardTypeHandler = async ({
         const codePoints = Array.from(effectiveText);
         let typed = 0;
         try {
-          for (let i = 0; i < codePoints.length; i += chunkSize) {
+          // Internal #323 — a chunk never ends between CR and LF: each is typed as an Enter of its own
+          // (`nutjs.ts` typeWithPlainEnter), so a CRLF split across two chunks would be two line breaks.
+          for (let i = 0, end = 0; i < codePoints.length; i = end) {
+            end = Math.min(i + chunkSize, codePoints.length);
+            if (codePoints[end - 1] === "\r" && codePoints[end] === "\n") end++;
             // ADR-036 — the leash decides whether to keep sending, so it has to
             // ask about the window the keys are aimed at. By title it answered
             // "still focused" when a same-titled SIBLING had taken the
@@ -2617,7 +2830,7 @@ export const keyboardTypeHandler = async ({
                 }
               );
             }
-            const chunk = codePoints.slice(i, i + chunkSize).join("");
+            const chunk = codePoints.slice(i, end).join("");
             // First chunk only, and only once the focus check above has let it
             // through: an abort at i=0 sends nothing at all.
             if (i === 0) {
@@ -2682,6 +2895,7 @@ export const keyboardTypeHandler = async ({
     const hints = {
       ...(warnings.length > 0 ? { warnings } : {}),
       ...(clipboardOutcome ? { clipboard: clipboardPasteHints(clipboardOutcome) } : {}),
+      ...(focusedType !== null ? { focusTakesNoText: focusedType } : {}),
     };
 
     return ok({
@@ -2773,7 +2987,7 @@ export const keyboardPressHandler = async ({
 
     // ADR-036 — the pinned handle. See the derivation in keyboard:type for why
     // this reads the public `hwnd` argument rather than `resolvedWin` alone.
-    const explicitHwnd = (hwnd !== undefined && resolvedWin) ? resolvedWin.hwnd : undefined;
+    const explicitHwnd = pinnedHandle(hwnd, windowTitle, resolvedWin);
 
     const warnings: string[] = [...(resolvedWin?.warnings ?? [])];
     const homingNotes: string[] = [];
@@ -2834,6 +3048,9 @@ export const keyboardPressHandler = async ({
       // A thread with no focused window drops the key (see `threadHasNoFocus`); the road is not taken.
       const pressNoReceiver = !!target && canInjectViaPostMessage(target.hwnd).supported && threadHasNoFocus(target.hwnd);
       if (target && canInjectViaPostMessage(target.hwnd).supported && !pressNoReceiver) {
+        // internal #380: a key posted to a window its dialog has disabled goes to the dialog.
+        const bgPressBlocked = beforePost(target.hwnd);
+        if (bgPressBlocked) return blockedByDialogFailure("keyboard:press", bgPressBlocked, { lensId, extra: { method: effectiveMethod } });
         // Phase A safety: evaluate lensId / auto-guard before WM_CHAR send so
         // BG path doesn't silently bypass guards (PR #64 Codex P1). See type
         // handler comment above for foregroundVerified=true rationale.
@@ -3049,6 +3266,7 @@ export const keyboardPressHandler = async ({
       foregroundVerified = fw.foregroundVerified;
       // internal #221: the window is on another virtual desktop — refused, nothing focused or sent.
       if (fw.offDesktop) return offDesktopFailure("keyboard:press", fw.offDesktop, { lensId });
+      if (fw.blockedByDialog) return blockedByDialogFailure("keyboard:press", fw.blockedByDialog, { lensId });
       // Issue #202: same contract as keyboard:type above — typed
       // ForegroundRestricted on dual refusal (mirror window.ts:170-185).
       if (fw.forceRefused) {
@@ -3224,11 +3442,12 @@ export const keyboardSequenceHandler = async ({
     // the destination check has let the call through (see keyboard:type).
     let effectiveWindowTitle = windowTitle;
     if (fixId) {
-      const vr = validateAndPrepareFix(fixId, "keyboard");
+      const vr = validateAndPrepareFix(fixId, "keyboard", "keyboard:sequence");
       if (!vr.ok || !vr.fix) return failWith(new Error(vr.errorCode!), "keyboard:sequence");
       if (typeof vr.fix.args.windowTitle === "string") effectiveWindowTitle = vr.fix.args.windowTitle;
     }
 
+    const askedTitle = effectiveWindowTitle;
     const resolvedWin = !fixId ? await resolveWindowTarget({ hwnd, windowTitle: effectiveWindowTitle }) : null;
     if (resolvedWin) effectiveWindowTitle = resolvedWin.title;
 
@@ -3237,7 +3456,7 @@ export const keyboardSequenceHandler = async ({
     // derivation for focus only; the guard then re-resolved by title and
     // refused the very calls the focus pin had just aimed correctly.
     // See keyboard:type for why the test is on the public `hwnd` argument.
-    const explicitHwnd = (hwnd !== undefined && resolvedWin) ? resolvedWin.hwnd : undefined;
+    const explicitHwnd = pinnedHandle(hwnd, askedTitle, resolvedWin);
 
     const warnings: string[] = [...(resolvedWin?.warnings ?? [])];
     const homingNotes: string[] = [];
@@ -3269,6 +3488,7 @@ export const keyboardSequenceHandler = async ({
       foregroundVerified = fw.foregroundVerified;
       // internal #221: the window is on another virtual desktop — refused, nothing focused or sent.
       if (fw.offDesktop) return offDesktopFailure("keyboard:sequence", fw.offDesktop, { lensId });
+      if (fw.blockedByDialog) return blockedByDialogFailure("keyboard:sequence", fw.blockedByDialog, { lensId });
       targetHwnd = fw.targetHwnd;
       if (fw.forceRefused) {
         const earlyEnv = lensId ? buildEnvelopeFor(lensId, { toolName: "keyboard:sequence" }) : null;
@@ -3762,9 +3982,9 @@ export function registerKeyboardTools(server: McpServer): void {
     {
       description: buildDesc({
         purpose: "Send keyboard input to a window: 'type' for text, 'press' for key combos, 'sequence' for atomic multi-step chords.",
-        details: "action='type' inserts text (auto-clipboard for non-ASCII, bypassing IME conversion). action='press' sends key combos like 'ctrl+c'/'alt+tab'. action='sequence' runs ordered steps in one keyboard lock — use for Alt+letter, letter mnemonic chains where intermediate tool calls would close the menu. windowTitle or hwnd is REQUIRED (blank/whitespace counts as neither) — the server focuses and auto-guards that window (identity, foreground, modal) first, and a call with neither stops with DestinationRequired before any key is sent. Use windowTitle:'@active' to aim at the foreground window on purpose; an hwnd naming a titleless window works only while that window is already foreground. DESKTOP_TOUCH_REQUIRE_DESTINATION=0 downgrades the stop to a warning.",
+        details: "action='type' inserts text (auto-clipboard for non-ASCII, bypassing IME conversion). action='press' sends key combos like 'ctrl+c'/'alt+tab'. action='sequence' runs ordered steps in one keyboard lock — use for Alt+letter, letter mnemonic chains where intermediate tool calls would close the menu. windowTitle or hwnd is REQUIRED (blank/whitespace counts as neither) — the server focuses that window first, and a call with neither stops with DestinationRequired before any key is sent. Use windowTitle:'@active' to aim at the foreground window on purpose; an hwnd naming a titleless window works only while that window is already foreground. DESKTOP_TOUCH_REQUIRE_DESTINATION=0 downgrades the stop to a warning.",
         prefer: "Set lensId for perception guards. Use desktop_act({action:'setValue'}) for UIA ValuePattern text fields.",
-        caveats: "win+r/win+x/win+s/win+l blocked. action='type' does not handle CJK IME composition — use use_clipboard=true or desktop_act({action:'setValue'}); neither lands while an IME composition is pending — commit or cancel it first. hints.clipboard reports the backend and whether the clipboard was restored. Non-ASCII text (CJK / emoji / diacritics / smart-quote-class punctuation) auto-clipboards to prevent silent-drop and Chrome accelerator hijack; pass forceKeystrokes:true to disable. Background (PostMessage/WM_CHAR) auto-engages for terminal-class windows (Windows Terminal / cmd / PowerShell); DTM_BG_AUTO=1 enables globally. Foreground non-terminal type runs a per-chunk leash; user focus-steal mid-stream aborts with FocusLostDuringType + context.typed/remaining; pass abortOnFocusLoss:false to disable. BG type verifies WM_CHAR via UIA TextPattern read-back; mismatch returns BackgroundInputNotDelivered (see SUGGESTS for false-positive notes). BG press read-back is scoped to terminal-class + enter/tab/arrow; other combos return verifyDelivery:'unverifiable', failure returns BackgroundKeyNotDelivered. action='sequence' is FG-only (BG/foreground_flash schema-rejected); emits verifyDelivery:'focus_only'; mid-loop focus theft returns MenuFocusLostMidSequence + context.remaining: Step[]. Win11 FG refusal returns ForegroundRestricted — terminal-class targets auto-engage BG (except a combo with ctrl/shift/alt and type with replaceAll, which go through FG and can return ForegroundRestricted too); non-terminal switch to desktop_act / click_element. Off-desktop target → WindowOnOtherDesktop, not sent.",
+        caveats: "win+r/win+x/win+s/win+l blocked. action='type' does not handle CJK IME composition — use use_clipboard=true or desktop_act({action:'setValue'}); neither lands while an IME composition is pending — commit or cancel it first. hints.clipboard says the backend and if the clipboard was restored. Non-ASCII text (CJK, emoji, diacritics, smart quotes) auto-clipboards, as keystrokes drop it or trigger Chrome accelerators; pass forceKeystrokes:true to disable. Background (PostMessage/WM_CHAR) auto-engages for classic console windows (cmd / PowerShell in conhost); DTM_BG_AUTO=1 enables globally. Windows Terminal: foreground, checked as terminal is (WindowsTerminalTargetUnsafe). Foreground non-terminal type runs a per-chunk leash; user focus-steal mid-stream aborts with FocusLostDuringType + context.typed/remaining; pass abortOnFocusLoss:false to disable. BG type verifies WM_CHAR via UIA TextPattern read-back; mismatch returns BackgroundInputNotDelivered. BG press read-back is scoped to terminal-class + enter/tab/arrow; other combos return verifyDelivery:'unverifiable', failure returns BackgroundKeyNotDelivered. action='sequence' is FG-only (BG/foreground_flash schema-rejected); emits verifyDelivery:'focus_only'; mid-loop focus theft returns MenuFocusLostMidSequence + context.remaining: Step[]. Win11 FG refusal returns ForegroundRestricted — terminal-class targets auto-engage BG (except a combo with ctrl/shift/alt and type with replaceAll, which go through FG and can return ForegroundRestricted too); non-terminal switch to desktop_act / click_element. Off-desktop target → WindowOnOtherDesktop. Window disabled by its dialog → WindowBlockedByDialog.",
         examples: [
           "keyboard({action:'type', text:'hello', windowTitle:'Untitled - Notepad'}) → text injected (guarded)",
           "keyboard({action:'type', text:'hello', windowTitle:'@active'}) → typed into the foreground window",

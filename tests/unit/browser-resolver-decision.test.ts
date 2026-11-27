@@ -117,6 +117,34 @@ describe("climbToClickable (ADR §1.2 D4, depth D=3)", () => {
   });
 });
 
+describe("decideActionTarget does not guess among controls a person can each press (internal #420)", () => {
+  // A plain radio passes the centre test; two 0x0 radios are pressed through their own labels. A person sees three
+  // choices; the strict pass saw one and pressed it (win2 on #1018: by:'role' radio pressed the plain one).
+  const plain = facts({ index: 0, chain: [node({ tag: "input", rect: { x: 0, y: 0, w: 13, h: 13 } })] });
+  const zero = (i: number) => facts({ index: i, chain: [node({ tag: "input", receivesEvents: false, reachedViaLabel: true, rect: { x: 40 * i, y: 0, w: 0, h: 0 } })] });
+  it("is ambiguous when other matches are reached through their own labels", () => {
+    expect(decideActionTarget([plain, zero(1), zero(2)], 3).kind).toBe("ambiguous");
+  });
+  it("still resolves one match that passes the centre test when the others cannot be pressed (covered, no label)", () => {
+    const covered = facts({ index: 1, chain: [node({ tag: "input", receivesEvents: false, rect: { x: 40, y: 0, w: 13, h: 13 } })] });
+    expect(decideActionTarget([plain, covered], 2).kind).toBe("resolved");
+  });
+  it("still resolves a widget drawn over the hidden control it stands for (/code-review on #1022)", () => {
+    // Choices: an opacity:0 select with its own <label>, under the div[role=combobox] drawn in its place.
+    const widget = facts({ index: 0, chain: [node({ tag: "div", role: "combobox", axControl: true, rect: { x: 100, y: 100, w: 240, h: 40 } })] });
+    const hiddenSelect = facts({ index: 1, chain: [node({ tag: "select", receivesEvents: false, reachedViaLabel: true, rect: { x: 100, y: 100, w: 240, h: 40 } })] });
+    expect(decideActionTarget([widget, hiddenSelect], 2).kind).toBe("resolved");
+  });
+  it("leaves the loose pass as it was: the gate there is off", () => {
+    expect(decideActionTarget([plain, zero(1)], 2, { requireReceivesEvents: false }).kind).toBe("ambiguous");
+  });
+  it("does not count a label-reached match that is disabled or of another role", () => {
+    const off = facts({ index: 1, chain: [node({ tag: "input", enabled: false, receivesEvents: false, reachedViaLabel: true, rect: { x: 40, y: 0, w: 0, h: 0 } })] });
+    const wrongRole = facts({ index: 2, chain: [node({ tag: "input", receivesEvents: false, reachedViaLabel: true, roleMatch: false, rect: { x: 80, y: 0, w: 0, h: 0 } })] });
+    expect(decideActionTarget([plain, off, wrongRole], 3).kind).toBe("resolved");
+  });
+});
+
 describe("decideActionTarget (ADR §1.2 D3 uniqueness contract)", () => {
   it("resolves when exactly one actionable strong candidate", () => {
     const d = decideActionTarget([facts({ index: 0, chain: [node({ tag: "button", rect: { x: 5, y: 6, w: 7, h: 8 } })] })], 1);
@@ -299,5 +327,47 @@ describe("ElementZeroSizeError (issue #441 — cdp-bridge typed zero-size error)
     expect(e.name).toBe("ElementZeroSizeError");
     // message still matches the legacy /zero size|hidden/i contract (e2e + callers)
     expect(e.message).toMatch(/zero size|hidden/i);
+  });
+});
+
+describe("decideActionTarget: every match only outside the viewport (issue #441's e2e after a fill)", () => {
+  const VP = { innerWidth: 800, innerHeight: 600 };
+  const btn = (i: number, rect: { x: number; y: number; w: number; h: number }, p: Partial<ClickableNode> = {}) =>
+    facts({ index: i, chain: [node({ tag: "button", receivesEvents: false, scrollsIntoView: true, rect, ...p })] });
+  const above = { x: 300, y: -300, w: 100, h: 20 };
+  const below = { x: 300, y: 900, w: 100, h: 20 };
+  it("says so, with no generic hints, when each pressable match lies wholly outside", () => {
+    const d = decideActionTarget([btn(0, above), btn(1, below)], 2, { viewport: VP });
+    expect(d).toMatchObject({ kind: "noActionable", offViewport: true });
+    if (d.kind === "noActionable") expect(d.next).toEqual([]);
+  });
+  it("keeps the generic answer when one press is in view (covered), one scrolling never shows, or no viewport is known", () => {
+    for (const fs of [
+      [btn(0, above), btn(1, { x: 300, y: 580, w: 100, h: 20 })],
+      [btn(0, above), btn(1, { x: -9999, y: 0, w: 100, h: 20 }, { scrollsIntoView: false })],
+    ]) {
+      const d = decideActionTarget(fs, 2, { viewport: VP });
+      expect(d.kind).toBe("noActionable");
+      expect(d.kind === "noActionable" && d.offViewport).toBeFalsy();
+      if (d.kind === "noActionable") expect(d.next).toEqual([...NO_ACTIONABLE_NEXT_HINTS]);
+    }
+    const none = decideActionTarget([btn(0, above)], 1);
+    expect(none.kind === "noActionable" && none.offViewport).toBeFalsy();
+    // A cut list (more matches than were read) may hold one in view (/code-review on the #441 fix).
+    const cut = decideActionTarget([btn(0, above), btn(1, below)], 12, { viewport: VP });
+    expect(cut.kind === "noActionable" && cut.offViewport).toBeFalsy();
+  });
+  it("counts controls, not matches, ignores matches that are no press, and reads the centre", () => {
+    // A button and its own label span climb to one button: one control.
+    const twice = decideActionTarget([btn(0, below), btn(1, below)], 2, { viewport: VP });
+    expect(twice).toMatchObject({ kind: "noActionable", offViewport: true, offViewportCount: 1 });
+    // A disabled button is no press either.
+    expect(decideActionTarget([btn(0, above), btn(1, below, { enabled: false })], 2, { viewport: VP })).toMatchObject({ offViewport: true, offViewportCount: 1 });
+    // A paragraph with no clickable beside the off-screen button is not a press.
+    const text = decideActionTarget([btn(0, below), facts({ index: 1, chain: [node({ receivesEvents: false, rect: { x: 0, y: 100, w: 200, h: 20 } })] })], 2, { viewport: VP });
+    expect(text).toMatchObject({ kind: "noActionable", offViewport: true, offViewportCount: 1 });
+    // Its top edge in view, its centre below the edge.
+    const edge = decideActionTarget([btn(0, { x: 300, y: 590, w: 100, h: 40 })], 1, { viewport: VP });
+    expect(edge).toMatchObject({ kind: "noActionable", offViewport: true });
   });
 });

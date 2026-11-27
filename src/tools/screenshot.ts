@@ -8,8 +8,9 @@ import { getWindows } from "../engine/nutjs.js";
 import { enumMonitors, getVirtualScreen, getWindowTitleW, getWindowRectByHwnd, enumWindowsInZOrder } from "../engine/win32.js";
 import { getUiElements, extractActionableElements, WINUI3_CLASS_RE, detectUiaBlind } from "../engine/uia-bridge.js";
 import type { UiElementsResult } from "../engine/uia-bridge.js";
-import { recognizeWindow, ocrWordsToActionable, runOcr, mergeNearbyWords, runSomPipeline, snapToDictionary, detectOcrLanguage } from "../engine/ocr-bridge.js";
-import type { OcrDictionaryEntry } from "../engine/ocr-bridge.js";
+import { recognizeWindow, recognizeWindowByHwnd, ocrWordsToLines, ocrWordsToActionable, runOcr, mergeNearbyWords, runSomPipeline, snapToDictionary, detectOcrLanguage, ocrLanguageWarning } from "../engine/ocr-bridge.js";
+import type { OcrDictionaryEntry, OcrWord } from "../engine/ocr-bridge.js";
+import { WindowExcludedError } from "../engine/tool-exclusion.js";
 import { refuseIfFrozen, WindowFrozenError } from "../engine/window-frozen.js";
 import { updateWindowCache, saveSnapshot } from "../engine/window-cache.js";
 import { CHROMIUM_TITLE_RE } from "./workspace.js";
@@ -30,13 +31,13 @@ import {
   buildCacheStateHints,
   toTargetHints,
   takeLastInvalidation,
+  handleObservationKey,
 } from "../engine/identity-tracker.js";
 import { getTextViaTextPattern } from "../engine/uia-bridge.js";
 import { stripAnsi, tailLines } from "../engine/ansi.js";
-import { getProcessIdentityByPid, getWindowProcessId } from "../engine/win32.js";
-import { resolveWindowTarget } from "./_resolve-window.js";
-
-const TERMINAL_PROCESS_RE = /^(WindowsTerminal|conhost|pwsh|powershell|cmd|bash|wsl|alacritty|wezterm|mintty)(\.exe)?$/i;
+import { getWindowClassName } from "../engine/win32.js";
+import { isTerminalWindow, isOcrOnlyTerminalWindow } from "../utils/terminal-process.js";
+import { resolveWindowTarget, findPlainTopLevelWindowsByTitle } from "./_resolve-window.js";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Schemas (plain objects — used by server.tool() and the macro registry)
@@ -164,7 +165,7 @@ export const screenshotSchema = {
   ocrLanguage: z
     .string()
     .optional()
-    .describe("BCP-47 language tag for the OCR engine (e.g. 'ja', 'en-US'). Auto-detects from system locale when omitted. Used when detail='text' (OCR fallback) or detail='ocr' (direct OCR)."),
+    .describe("BCP-47 language tag for the OCR engine (e.g. 'ja', 'en-US'). Auto-detects from system locale when omitted. Used when detail='text' (OCR fallback), 'som' or 'ocr'. With no OCR pack installed for it, Windows reads with another installed language and hints.warnings says so (ocr_language_fallback)."),
   preprocessPolicy: z
     .enum(["auto", "aggressive", "minimal"])
     .default("auto")
@@ -266,13 +267,14 @@ export const getScreenInfoSchema = {};
  * Build action-oriented UIA data for a window.
  * Returns the structured result and the raw UIA output (needed for hints).
  */
-async function buildUiaData(title: string, hwnd?: bigint, cached?: boolean): Promise<{
+async function buildUiaData(title: string, hwnd?: bigint, cached?: boolean, pinned = false): Promise<{
   result: ReturnType<typeof extractActionableElements>;
   raw: UiElementsResult | null;
   cacheHit: boolean;
 }> {
   try {
-    const raw = await getUiElements(title, 6, 120, 8000, { hwnd, cached });
+    // pinned: read the window `hwnd` names (internal #393); otherwise `hwnd` only keys the cache.
+    const raw = await getUiElements(title, 6, 120, 8000, pinned && hwnd !== undefined ? { pinnedHwnd: hwnd, cached } : { hwnd, cached });
     const cacheHit = !!(raw as { _cacheHit?: boolean })._cacheHit;
     return { result: extractActionableElements(raw), raw, cacheHit };
   } catch {
@@ -282,6 +284,35 @@ async function buildUiaData(title: string, hwnd?: bigint, cached?: boolean): Pro
       cacheHit: false,
     };
   }
+}
+
+/**
+ * internal #393: the window a handle names, from the window list, else from the handle's own rect (the list
+ * leaves untitled windows out). null when neither can place it — the caller does not fall back to a title.
+ */
+function windowOfHandle(
+  wins: ReadonlyArray<{ hwnd: bigint; title: string; region: { x: number; y: number; width: number; height: number } }>,
+  hwnd: bigint,
+): { hwnd: bigint; title: string; region: { x: number; y: number; width: number; height: number } } | null {
+  const listed = wins.find((w) => w.hwnd === hwnd);
+  if (listed) return { hwnd: listed.hwnd, title: listed.title, region: listed.region };
+  const rect = getWindowRectByHwnd(hwnd);
+  return rect !== null ? { hwnd, title: "", region: rect } : null;
+}
+
+/**
+ * The homing snapshot is filed under a title and read back by title, which finds the first window with it.
+ * A window reached by its handle is filed only when it is that first window, so a later click by title is not
+ * homed by a same-titled twin's position (gate 2 on #963).
+ */
+function saveSnapshotIfTitleFindsIt(
+  wins: ReadonlyArray<{ hwnd: bigint; title: string; region: { x: number; y: number; width: number; height: number } }>,
+  title: string | undefined,
+  win: { hwnd: bigint; region: { x: number; y: number; width: number; height: number } } | null | undefined,
+): void {
+  if (!title || !win) return;
+  const first = wins.find((w) => w.title.toLowerCase().includes(title.toLowerCase()));
+  if (first?.hwnd === win.hwnd) saveSnapshot(title, win.region);
 }
 
 /** @deprecated Use buildUiaData for full detail=text handling */
@@ -455,7 +486,8 @@ export const screenshotHandler = async (args: {
 
     // ── detail=som: Set-of-Marks image + OCR elements ────────────────────────
     if (effectiveDetail === "som") {
-      if (!effectiveTitle) {
+      // An untitled window named by its handle is a target too (gate 2 on #963): runSomPipeline takes the handle.
+      if (!effectiveTitle && resolvedWin?.hwnd == null) {
         return failWith(
           "detail='som' requires windowTitle or hwnd to target a specific window.",
           "screenshot"
@@ -465,10 +497,12 @@ export const screenshotHandler = async (args: {
       // Pass hwnd when resolveWindowTarget found one; otherwise pass null and
       // let runSomPipeline do its own title-based window search (avoiding a
       // redundant enumWindowsInZOrder call).
-      const resolvedTitle = resolvedWin?.title ?? effectiveTitle;
+      const resolvedTitle = resolvedWin?.title ?? effectiveTitle ?? "";
       const targetHwnd = resolvedWin?.hwnd ?? null;
 
       const somResult = await runSomPipeline(resolvedTitle, targetHwnd, ocrLanguage, 2, preprocessPolicy, preprocessAdaptive);
+      const somLangWarning = ocrLanguageWarning(ocrLanguage); // internal #357 (gate 2 on #961)
+      if (somLangWarning !== null) screenshotWarnings.push(somLangWarning);
       const content: ToolResult["content"] = [
         {
           type: "text" as const,
@@ -604,23 +638,45 @@ export const screenshotHandler = async (args: {
 
     // ── detail=text: UIA element tree as JSON ────────────────────────────────
     if (effectiveDetail === "text") {
-      if (effectiveTitle) {
+      // internal #362 / #393: a window given by its handle (hwnd, @active, a dialog preferred over its owner)
+      // is read from that handle on every road below — its class, its tree, its OCR, its snapshot and its
+      // identity — untitled included. Only a window named by title is found by title.
+      const handleWin = resolvedWin?.hwnd != null ? resolvedWin : null;
+      const handleClass = handleWin !== null ? getWindowClassName(handleWin.hwnd) : "";
+      const handleIsTerminal = handleWin !== null && isTerminalWindow(handleClass);
+      // internal #363: a terminal UI Automation cannot read (mintty) named by its handle, untitled included.
+      const handleIsOcrTerminal = handleWin !== null && isOcrOnlyTerminalWindow(handleClass);
+      if (effectiveTitle || handleWin !== null) {
         const wins = enumWindowsInZOrder();
         updateWindowCache(wins);
+        // A window named by its handle stays on that handle below, the frozen check and every read included
+        // (agy on #962, internal #393: a same-titled window's tree came back from the cache).
+        const handlePinned = handleWin !== null;
+        const byHandle = handlePinned ? windowOfHandle(wins, handleWin!.hwnd) ?? undefined : undefined;
+        // A console the CALLER named by hwnd is observed under that handle, so two same-titled windows are not
+        // taken for one that restarted; so is an untitled one, whose "" would key every such window. @active
+        // named a title, and keeps the title's restart question (ADR-036, codex on #960). One rule, every road.
+        const byHandleKey = hwndParam !== undefined || !effectiveTitle;
 
         // Save screenshot-time snapshot for homing — survives external cache
         // mutations from focus_window / window_dock between screenshot and click.
-        const snapWin = wins.find((w) => w.title.toLowerCase().includes(effectiveTitle.toLowerCase()));
-        if (snapWin) saveSnapshot(effectiveTitle, snapWin.region);
+        saveSnapshotIfTitleFindsIt(
+          wins,
+          effectiveTitle,
+          handlePinned ? byHandle : wins.find((w) => w.title.toLowerCase().includes(effectiveTitle!.toLowerCase())),
+        );
 
         // Resolve the full window title from the partial match, then test the
         // Chromium regex against the resolved title — not the user-supplied
         // substring (which typically won't contain the "- Google Chrome" suffix).
-        const resolvedWin2 = resolvedWin
-          ? wins.find((w) => w.title === resolvedWin.title) ?? wins.find((w) => w.title.toLowerCase().includes(effectiveTitle.toLowerCase()))
-          : wins.find((w) => w.title.toLowerCase().includes(effectiveTitle.toLowerCase()));
-        const resolvedTitle = resolvedWin2?.title ?? effectiveTitle;
-        const targetHwnd = resolvedWin2?.hwnd ?? null;
+        const resolvedWin2 = handlePinned
+          ? byHandle
+          : resolvedWin
+            ? wins.find((w) => w.title === resolvedWin.title) ?? wins.find((w) => w.title.toLowerCase().includes(effectiveTitle!.toLowerCase()))
+            : wins.find((w) => w.title.toLowerCase().includes(effectiveTitle!.toLowerCase()));
+        // || not ??: a handle placed by its rect carries title "", and the caller's own title then stands (agy on #963).
+        const resolvedTitle = resolvedWin2?.title || effectiveTitle || "";
+        const targetHwnd = handlePinned ? handleWin!.hwnd : (resolvedWin2?.hwnd ?? null);
         // Internal #247 (codex on 45cf57d1): before any UIA read — the 90 s UIA cache would serve a
         // tree read while the app was shown as its contents now, and with actionable elements in it
         // no OCR (where the other refusals sit) runs at all.
@@ -628,21 +684,18 @@ export const screenshotHandler = async (args: {
         const isChromium = CHROMIUM_TITLE_RE.test(resolvedTitle);
 
         // terminalGuard — for terminal hosts, UIA actionable is meaningless; use TextPattern.
-        let isTerminal = false;
-        if (targetHwnd !== null) {
-          try {
-            const pid = getWindowProcessId(targetHwnd);
-            const procName = getProcessIdentityByPid(pid).processName;
-            isTerminal = TERMINAL_PROCESS_RE.test(procName);
-          } catch { /* ignore */ }
-        }
+        // Decided by the window's class, not by the process that owns it (internal #229).
+        // getWindowClassName answers "" for a window it cannot read.
+        const isTerminal = handlePinned ? handleIsTerminal : targetHwnd !== null && isTerminalWindow(getWindowClassName(targetHwnd));
         if (isTerminal) {
-          const obs = observeTarget(effectiveTitle, targetHwnd!, resolvedTitle);
+          const obs = observeTarget(byHandleKey ? handleObservationKey(targetHwnd!) : effectiveTitle!, targetHwnd!, resolvedTitle);
           const identityHints = toTargetHints(obs.identity);
           const invalidation = obs.invalidatedBy
             ? { reason: obs.invalidatedBy, previousTarget: obs.previousTarget }
             : takeLastInvalidation();
-          const raw = (await getTextViaTextPattern(resolvedTitle).catch(() => null)) ?? "";
+          // Read the window resolved above, not the first one with this title (a same-titled twin, or an
+          // untitled console whose "" title names every window).
+          const raw = (await getTextViaTextPattern(resolvedTitle, undefined, { pinnedHwnd: targetHwnd! }).catch(() => null)) ?? "";
           const cleaned = stripAnsi(raw);
           const text = tailLines(cleaned, 80);
           const cacheStateHints = buildCacheStateHints(targetHwnd, invalidation);
@@ -664,11 +717,69 @@ export const screenshotHandler = async (args: {
           };
         }
 
+        // internal #363: a terminal whose text UI Automation does not expose (Git Bash's mintty) is read
+        // from its pixels, as text, in the terminal's shape: the handle named, or with none named, the window
+        // found by title (a named handle is never swapped for a same-titled window, gate 2 on #962).
+        const ocrTerminalHwnd = handleIsOcrTerminal
+          ? handleWin!.hwnd
+          : handleWin === null && targetHwnd !== null && isOcrOnlyTerminalWindow(getWindowClassName(targetHwnd)) ? targetHwnd : null;
+        const ocrTerminalWin = ocrTerminalHwnd !== null ? windowOfHandle(wins, ocrTerminalHwnd) ?? undefined : undefined;
+        // Set when the OCR road was tried and gave nothing: the road below lists the controls and does not OCR
+        // again (by title, after a by-handle read failed).
+        let ocrTerminalTried = false;
+        if (ocrTerminalHwnd !== null && ocrTerminalWin !== undefined && ocrFallback !== "never") {
+          // An OCR that cannot run (no win-ocr.exe, a failed capture) or reads nothing leaves the window on the
+          // road below, which still lists its controls, with a warning saying so. A refusal (an excluded or
+          // frozen window) is not read around.
+          let words: OcrWord[] | null = null;
+          try {
+            ({ words } = await recognizeWindowByHwnd(ocrTerminalHwnd, ocrTerminalWin.region, ocrLanguage));
+            const ocrLangWarning = ocrLanguageWarning(ocrLanguage); // internal #357
+            if (ocrLangWarning !== null) screenshotWarnings.push(ocrLangWarning);
+          } catch (e) {
+            if (e instanceof WindowExcludedError || e instanceof WindowFrozenError) throw e;
+            screenshotWarnings.push(`ocr_failed: this terminal exposes no text to UI Automation and OCR could not read it (${e instanceof Error ? e.message : String(e)}); its controls are listed instead`);
+          }
+          if (words !== null && words.length === 0) {
+            screenshotWarnings.push("ocr_read_nothing: this terminal exposes no text to UI Automation and OCR found no text in it (minimized, or blank); its controls are listed instead");
+            words = null;
+          }
+          ocrTerminalTried = words === null;
+          if (words !== null) {
+            const obs = observeTarget(byHandleKey ? handleObservationKey(ocrTerminalHwnd) : effectiveTitle!, ocrTerminalHwnd, ocrTerminalWin.title);
+            const invalidation = obs.invalidatedBy
+              ? { reason: obs.invalidatedBy, previousTarget: obs.previousTarget }
+              : takeLastInvalidation();
+            const cacheStateHints = buildCacheStateHints(ocrTerminalHwnd, invalidation);
+            return {
+              content: [{
+                type: "text" as const,
+                text: JSON.stringify({
+                  window: ocrTerminalWin.title,
+                  actionable: [],
+                  textContent: tailLines(ocrWordsToLines(words), 80),
+                  hints: {
+                    terminalGuard: true,
+                    textSource: "ocr",
+                    ocrFallbackFired: true,
+                    target: toTargetHints(obs.identity),
+                    ...(Object.keys(cacheStateHints).length > 0 ? { caches: cacheStateHints } : {}),
+                    ...(screenshotWarnings.length > 0 ? { warnings: screenshotWarnings } : {}),
+                  },
+                }, null, 2),
+              }],
+            };
+          }
+        }
+        // An untitled window comes this far only by its handle, and every read below is scoped by it.
+        const titleKey = effectiveTitle || resolvedTitle;
+
         // Identity tracking — fires invalidation if pid/startTime changed.
         let identityHints: ReturnType<typeof toTargetHints> | null = null;
         let invalidation: ReturnType<typeof takeLastInvalidation> = null;
         if (targetHwnd !== null) {
-          const obs = observeTarget(effectiveTitle, targetHwnd, resolvedTitle);
+          // Keyed as on the terminal road: by handle when the caller named one, or the window is untitled.
+          const obs = observeTarget(byHandleKey ? handleObservationKey(targetHwnd) : titleKey, targetHwnd, resolvedTitle);
           identityHints = toTargetHints(obs.identity);
           if (obs.invalidatedBy) {
             invalidation = { reason: obs.invalidatedBy, previousTarget: obs.previousTarget };
@@ -684,11 +795,14 @@ export const screenshotHandler = async (args: {
         if (isChromium) {
           // Skip UIA entirely for Chromium — it's slow and returns almost nothing useful.
           // Go directly to OCR fallback below.
-          result = { window: effectiveTitle, actionable: [], texts: [] };
+          result = { window: titleKey, actionable: [], texts: [] };
           raw = null;
         } else {
           // Try cache first — large UI trees benefit from skipping PowerShell startup
-          ({ result, raw, cacheHit } = await buildUiaData(effectiveTitle, targetHwnd ?? undefined, true));
+          // Scoped to the window resolved above on either road, so the tree is that window's and the cache is
+          // keyed by the window actually read — a title read filed under a twin's handle answered a later pinned
+          // read with the twin's tree (gate 2 on #963).
+          ({ result, raw, cacheHit } = await buildUiaData(titleKey, targetHwnd ?? undefined, true, targetHwnd !== null));
         }
 
         // Compute hints from raw UIA output
@@ -721,8 +835,8 @@ export const screenshotHandler = async (args: {
         //   - auto + UIA has no actionable elements, OR
         //   - auto + UIA is sparse (< 5 elements, typical for Chrome)
         const shouldOcr =
-          ocrFallback === "always" ||
-          (ocrFallback === "auto" && (result.actionable.length === 0 || uiaSparse || isChromium));
+          !ocrTerminalTried && (ocrFallback === "always" ||
+          (ocrFallback === "auto" && (result.actionable.length === 0 || uiaSparse || isChromium)));
 
         // UIA dictionary for snap-correction (commit 2-4).
         // Built from enabled elements with screen-absolute boundingRect.
@@ -738,8 +852,10 @@ export const screenshotHandler = async (args: {
         let frozen = false;
         if (shouldOcr && uiaBlind.blind) {
           try {
-            const somResult = await runSomPipeline(effectiveTitle, targetHwnd, ocrLanguage, 2, preprocessPolicy, preprocessAdaptive, uiaDict);
+            const somResult = await runSomPipeline(titleKey, targetHwnd, ocrLanguage, 2, preprocessPolicy, preprocessAdaptive, uiaDict);
             hints.ocrFallbackFired = true;
+            const somLanguageWarning = ocrLanguageWarning(ocrLanguage); // internal #357
+            if (somLanguageWarning !== null) hints.warnings = [...(hints.warnings ?? []), somLanguageWarning];
             (hints as Record<string, unknown>).somMode = true;
             (hints as Record<string, unknown>).uiaBlindReason = uiaBlind.reason;
 
@@ -796,7 +912,16 @@ export const screenshotHandler = async (args: {
 
         if (shouldOcr && !frozen) {
           try {
-            const { words, origin } = await recognizeWindow(effectiveTitle, ocrLanguage);
+            // A named handle is OCR'd by that handle; a title finds its window as before (internal #393).
+            // The window resolved above, on either road: the tree was read from it, so the OCR is too (agy on
+            // #963). A named handle that cannot be placed now is not swapped for a window found by title.
+            const pinnedRegion = targetHwnd !== null ? resolvedWin2?.region ?? null : null;
+            if (handlePinned && pinnedRegion === null) {
+              throw new Error("target_rect_unreadable: the named window could not be placed, so it was not OCR'd");
+            }
+            const { words, origin } = pinnedRegion !== null
+              ? await recognizeWindowByHwnd(targetHwnd!, pinnedRegion, ocrLanguage)
+              : await recognizeWindow(titleKey, ocrLanguage);
             // Convert words to screen-absolute coords so snapToDictionary locality
             // filter aligns with UIA boundingRect (also screen-absolute).
             const screenAbsWords = words.map((w) => ({
@@ -821,11 +946,15 @@ export const screenshotHandler = async (args: {
               a.region.y !== b.region.y ? a.region.y - b.region.y : a.region.x - b.region.x
             );
             hints.ocrFallbackFired = true;
+            const ocrLangWarning = ocrLanguageWarning(ocrLanguage); // internal #357
+            if (ocrLangWarning !== null) hints.warnings = [...(hints.warnings ?? []), ocrLangWarning];
           } catch (ocrErr) {
             if (ocrErr instanceof WindowFrozenError) {
               // Internal #247: the same reason on this road, which is reached without the SoM step
               // when UIA is not judged blind (gate 2 on 46f67178).
               hints.warnings = [...(hints.warnings ?? []), `target_window_frozen: ${ocrErr.callerDetail}`];
+            } else if (ocrErr instanceof Error && ocrErr.message.startsWith("target_rect_unreadable:")) {
+              hints.warnings = [...(hints.warnings ?? []), ocrErr.message];
             }
             // Otherwise: OCR unavailable (language pack missing, WinRT error) — silently skip
           }
@@ -856,7 +985,9 @@ export const screenshotHandler = async (args: {
       ? { format: "webp" as const, webpQuality, grayscale, dotByDotMaxDimension }
       : { maxDimension, grayscale };
 
-    if (effectiveTitle) {
+    // internal #393: a window named by its handle is captured as itself, untitled included; before, an
+    // untitled one fell through to a capture of the whole screen.
+    if (effectiveTitle || resolvedWin?.hwnd != null) {
       // hwnd-first resolution: prefer resolvedWin.hwnd (from resolveWindowTarget,
       // case 1 hwnd / case 2 @active / case 4 dialog-via-owner), else find the
       // window by title via enumWindowsInZOrder so we get a real bigint hwnd
@@ -867,13 +998,15 @@ export const screenshotHandler = async (args: {
       let targetHwnd: bigint | null = resolvedWin?.hwnd ?? null;
       let windowRegion: { x: number; y: number; width: number; height: number } | undefined;
       if (targetHwnd !== null && resolvedWin) {
-        const wins = enumWindowsInZOrder();
-        const match = wins.find((w) => w.hwnd === targetHwnd);
-        if (match) {
-          windowRegion = { x: match.region.x, y: match.region.y, width: match.region.width, height: match.region.height };
+        // The handle's window, untitled included. One that cannot be placed is not swapped for a window
+        // found by title (gate 2 on #963): the answer is that the named window was not found.
+        const named = windowOfHandle(enumWindowsInZOrder(), targetHwnd);
+        if (!named) {
+          return failWith(`WindowNotFound: no visible window with hwnd "${String(targetHwnd)}"`, "screenshot");
         }
+        windowRegion = { ...named.region };
       }
-      if (!windowRegion) {
+      if (!windowRegion && effectiveTitle) {
         const wins = enumWindowsInZOrder();
         const q = effectiveTitle.toLowerCase();
         const match = wins.find((w) => w.title.toLowerCase().includes(q));
@@ -883,7 +1016,9 @@ export const screenshotHandler = async (args: {
         }
       }
       if (!windowRegion || targetHwnd === null) {
-        return failWith(`Window not found: "${effectiveTitle}"`, "screenshot", { windowTitle: effectiveTitle });
+        return effectiveTitle
+          ? failWith(`Window not found: "${effectiveTitle}"`, "screenshot", { windowTitle: effectiveTitle })
+          : failWith(`WindowNotFound: no visible window with hwnd "${String(resolvedWin?.hwnd)}"`, "screenshot");
       }
 
       // Populate caches for homing. This is the primary coordinate-copy path
@@ -894,8 +1029,9 @@ export const screenshotHandler = async (args: {
       //   - saveSnapshot preserves this screenshot-time window position so the
       //     delta survives focus_window / window_dock mutating the main cache
       //     between this capture and the follow-up mouse_click.
-      updateWindowCache(enumWindowsInZOrder());
-      saveSnapshot(effectiveTitle, windowRegion);
+      const winsNow = enumWindowsInZOrder();
+      updateWindowCache(winsNow);
+      saveSnapshotIfTitleFindsIt(winsNow, effectiveTitle, { hwnd: targetHwnd, region: windowRegion });
 
       let originX = windowRegion.x;
       let originY = windowRegion.y;
@@ -1133,6 +1269,24 @@ export const screenshotBgHandler = async ({
       }
     }
 
+    // internal #248 (win2): a plain title that more than one window carries captured the first in
+    // nut-js's list without a word. Counted with the matcher `resolveWindowTarget` used for it (plain
+    // top-level windows, dialogs and owned windows left out), and said in the words other tools use.
+    if (hwnd && resolvedWin === null) {
+      const matches = findPlainTopLevelWindowsByTitle(effectiveTitle, { excludeMinimized: false, excludeDialogsAndOwned: true, logAs: "off" });
+      // The window captured is always one of the count: this loop can take an owned window the matcher
+      // leaves out (win2 on #924: "3 windows match" beside four names).
+      const others = matches.filter((m) => m.hwnd !== hwnd);
+      const total = others.length + 1;
+      if (total > 1) {
+        const named = others.slice(0, 5).map((m) => `"${m.title}" (hwnd ${String(m.hwnd)})`).join(", ");
+        const more = others.length > 5 ? ` and ${others.length - 5} more` : "";
+        bgWarnings.push(
+          `${total} windows match "${effectiveTitle}"; captured "${foundTitle}" (hwnd ${String(hwnd)}), not ${named}${more}. Pass hwnd to capture another.`,
+        );
+      }
+    }
+
     if (!hwnd) {
       // Phase 4: surfaced to LLM via screenshot(mode='background') dispatcher.
       return failWith(`Window not found: "${effectiveTitle}"`, "screenshot", { windowTitle: effectiveTitle });
@@ -1268,14 +1422,20 @@ export const screenshotOcrHandler = async ({
     const effectiveTitle = resolvedWin?.title ?? windowTitle;
     const ocrWarnings: string[] = [...(resolvedWin?.warnings ?? [])];
     const wins = enumWindowsInZOrder();
-    const win = wins.find((w) => w.title.toLowerCase().includes(effectiveTitle.toLowerCase()));
+    // internal #393 (gate 2 on #963): a window named by its handle is OCR'd as itself, untitled included,
+    // and is not swapped for a window found by title.
+    const win = resolvedWin?.hwnd != null
+      ? windowOfHandle(wins, resolvedWin.hwnd)
+      : wins.find((w) => w.title.toLowerCase().includes(effectiveTitle.toLowerCase())) ?? null;
     if (win) {
       updateWindowCache(wins);
-      saveSnapshot(effectiveTitle, win.region);
+      saveSnapshotIfTitleFindsIt(wins, effectiveTitle, win);
     }
     if (!win) {
       // Phase 4: surfaced to LLM via screenshot(detail='ocr') dispatcher.
-      return failWith(`Window not found: "${effectiveTitle}"`, "screenshot", { windowTitle: effectiveTitle });
+      return resolvedWin?.hwnd != null
+        ? failWith(`WindowNotFound: no visible window with hwnd "${String(resolvedWin.hwnd)}"`, "screenshot")
+        : failWith(`Window not found: "${effectiveTitle}"`, "screenshot", { windowTitle: effectiveTitle });
     }
 
     const origin = { x: win.region.x, y: win.region.y };
@@ -1308,6 +1468,8 @@ export const screenshotOcrHandler = async ({
       : null;
 
     const rawWords = await runOcr(captured.base64, language);
+    const languageWarning = ocrLanguageWarning(language); // internal #357
+    if (languageWarning !== null) ocrWarnings.push(languageWarning);
 
     // Scale image-local bboxes → screen coords, then merge adjacent characters
     const scaledWords = rawWords.map((w) => ({
@@ -1458,7 +1620,7 @@ export function registerScreenshotTools(server: McpServer): void {
         "Foreground detail='image' returns a by-ref resource_link by default; pass confirmImage=true to also receive inline pixels. " +
         "diffMode requires a prior full-capture baseline (non-diff call or workspace_snapshot) — calling diffMode cold returns a full frame, not a diff. " +
         "mode='background' requires windowTitle or hwnd, and only composes with detail in {'image','meta'} — detail='text'/'som'/'ocr' run only against foreground capture (the dispatcher rejects the conflicting combination). Passing mode='background' is itself the acknowledgement that image pixels are wanted, so confirmImage is NOT required for it (matches the former screenshot_background contract). fullContent=false enables legacy mode (faster but GPU windows may be black). " +
-        "detail='ocr' requires windowTitle or hwnd; first call may take ~1s (WinRT cold-start) and the matching OCR language pack must be installed.",
+        "detail='ocr' requires windowTitle or hwnd; first call may take ~1s (WinRT cold-start). Without an OCR pack for the language, another installed one reads and hints.warnings says so.",
       examples: [
         "screenshot() → meta orientation of all windows",
         "screenshot({detail:'text', windowTitle:'Notepad'}) → clickable elements with coords",

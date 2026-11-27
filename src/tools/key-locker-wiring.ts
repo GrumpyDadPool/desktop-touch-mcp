@@ -11,8 +11,8 @@
 //
 // The six gaps the plan enumerated (Fable review) are resolved in the seams here + the W-4a hot-path helpers:
 //   gap1 anchor  — `manager.launchAnchoredConsole()` (a classic injectable conhost) → `onLocalPaneLaunched`.
-//   gap2 read    — every title-keyed read/inject goes through `resolveTitleByHwnd(paneId)` (substring-unique or
-//                  decline), so a same-title sibling can never redirect it.
+//   gap2 read    — every read goes by paneId (`readTerminalRawByPaneId`: a classic pane by its handle, a wt pane
+//                  by its pinned nonce title — internal #331 / #337), so a same-title sibling can never redirect it.
 //   gap3 close   — the tick timer polls the event-bus `window_disappeared` → `onPaneClosed`.
 //   gap5 auth    — `readPaneAfterAuth` is a BOUNDED POLL (not a single read) so an in-progress prompt does not
 //                  false-reject and discard the correct secret.
@@ -20,6 +20,7 @@
 //                  (`buildExitProbe`), NEVER re-running it.
 
 import type { ToolResult } from "./_types.js";
+import { armEndEvent, writePollEvent } from "../engine/key-locker/poll-log.js";
 import type { BindingMeta } from "../engine/key-locker/binding-store.js";
 import { BindingStore } from "../engine/key-locker/binding-store.js";
 import type { BindingUri } from "../engine/key-locker/binding.js";
@@ -36,6 +37,7 @@ import {
 import { getProcessIdentityByPid } from "../engine/win32.js";
 import { inject } from "../engine/key-locker/injector.js";
 import { runFillOnce, widenForFillOnce, type FillOnceOutcome } from "../engine/key-locker/fill-once.js";
+import { KeptTags } from "../engine/key-locker/kept-tags.js";
 import {
   KeyLockerCaptureDriver,
   type CaptureDriverDeps,
@@ -53,8 +55,7 @@ import {
   isSecretInputPrompt,
   lastNonEmptyPromptLine,
   parseExitSentinel,
-  readTerminalRaw,
-  resolvePaneTitle,
+  readTerminalRawByPaneId,
   setTerminalDispatchHook,
   terminalSendHandler,
   type ExitShell,
@@ -107,8 +108,21 @@ export class KeyLockerWiring {
   private readonly launchedPanes: Array<{ paneId: string; host: "classic" | "windows-terminal"; launchTitle: string; launchedAt: string }> = [];
   /** windowTitles already nudged toward launch_console (Phase 3 dedup — one advisory per pane, no spam). */
   private readonly nudgedTitles = new Set<string>();
+  /** internal #281: fill_once secrets kept per pane under a tag (ids only — the secrets are in the helper). */
+  private readonly keptTags: KeptTags;
 
   constructor(private readonly manager: KeyLockerManager) {
+    this.keptTags = new KeptTags({
+      liveHolder: () => manager.liveHost(),
+      // Best-effort, on the live helper only: never start a helper to erase what a dead one already lost.
+      erase: (ids) => {
+        const h = manager.liveHost();
+        if (h === null) return;
+        for (const id of ids) void h.delete(id).catch(() => {});
+      },
+    });
+    // The kept secrets live in the helper's memory: it must not be idle-disposed while any pane holds one.
+    manager.setIdleKeepAlive(() => this.keptTags.hasAny());
     this.driver = new KeyLockerCaptureDriver(this.buildDeps());
   }
 
@@ -166,6 +180,9 @@ export class KeyLockerWiring {
     if (this.eventSubId !== null) { unsubscribe(this.eventSubId); this.eventSubId = null; }
     setTerminalDispatchHook(null);
     setCredentialAdvisor(null);
+    // internal #281: the kept tags die with the helper below; forget the map and stop holding it alive.
+    this.keptTags.clear();
+    this.manager.setIdleKeepAlive(null);
     // close(), not dispose(): an op that fails because the host is going away must not start a new one (#282).
     return this.manager.close().catch(() => {});
   }
@@ -273,7 +290,9 @@ export class KeyLockerWiring {
    * is LOCKER-derived — the pane's LAUNCH title (a nonce the locker chose), never its live title, which a
    * remote host can rewrite after login; `reason` is the assistant's text, shown as such.
    */
-  async fillOnce(paneId: string, reason: string, submit: boolean): Promise<FillOnceOutcome> {
+  async fillOnce(
+    paneId: string, reason: string, submit: boolean, opts: { tag?: string; retype?: boolean } = {},
+  ): Promise<FillOnceOutcome> {
     // The LATEST launch under this id (a classic hwnd can be reused), with its launch time so the user can
     // tell which window it is even after an ssh login has rewritten the live title.
     const launched = [...this.launchedPanes].reverse().find((p) => p.paneId === paneId);
@@ -281,6 +300,8 @@ export class KeyLockerWiring {
       ? `the locker console opened at ${launched.launchedAt} ("${launched.launchTitle}")`
       : `the locker console (pane ${paneId})`;
     const m = this.manager;
+    // The helper that took THIS call's secret: a new tag is kept only if that helper is still the live one.
+    let capturedBy: object | null = null;
     return runFillOnce(
       {
         claim: (id) => this.driver.claimForFillOnce(id),
@@ -292,20 +313,54 @@ export class KeyLockerWiring {
         readPromptTail: (id) => this.readFillOncePromptTail(id),
         mintOpaqueId: () => randomUUID(),
         capture: (id, dialog) =>
-          m.withHost((h) => h.capture(id, { label: dialog.label, note: dialog.note, purpose: "fill_once" }))
-            .then((r) => ({ captured: r.captured })),
+          m.withHost((h) => {
+            capturedBy = h;
+            return h.capture(id, {
+              label: dialog.label, note: dialog.note, purpose: "fill_once",
+              ...(dialog.tag !== undefined ? { tag: dialog.tag } : {}),
+            });
+          }).then((r) => ({ captured: r.captured, ...(r.timedOut === true && { timedOut: true as const }) })),
         stillAnchored: (id) => this.driver.hasPane(id),
+        probeAt: async (anchor) => {
+          const target = assembleInjectTarget(anchor, false);
+          if (target === null) return { ok: false, code: "target_gone" };
+          return m.withHost((h) => h.probe({ ...target, requireEchoOff: true }));
+        },
         injectAt: async (anchor, id, sub) => {
           const target = assembleInjectTarget(anchor, sub);
           if (target === null) return { ok: false, code: "target_gone" };
-          // The locker writes only while the console has echo OFF — a real ssh / sudo password read. The
-          // process gate alone is a name check; a backgrounded ssh plus a `Read-Host` would pass it.
+          // The locker writes only while the console has echo OFF (a staged `Read-Host` echoes) and a process
+          // there is waiting on the ssh / sudo (internal #333: a background ssh leaves echo off while the
+          // shell's own `Read-Host` reads). The process gate alone is a name check.
           return m.withHost((h) => h.inject(id, { ...target, requireEchoOff: true }));
         },
         deleteSecret: (id) => m.withHost((h) => h.delete(id)).then(() => undefined),
+        kept: {
+          lookup: (id, anchor, tag) => this.keptTags.lookup(id, anchor, tag),
+          count: (id, anchor) => this.keptTags.count(id, anchor),
+          confirm: (dialog) => m.withHost((h) => h.confirmKeptFill(dialog)),
+          alwaysAt: (id, anchor, tag) => this.keptTags.alwaysAt(id, anchor, tag),
+          allowAlways: (id, anchor, tag, opaqueId, line) => { this.keptTags.allowAlways(id, anchor, tag, opaqueId, line); },
+          keep: (id, anchor, tag, opaqueId) => this.keptTags.keep(id, anchor, tag, opaqueId, capturedBy),
+        },
       },
-      { paneId, dialog: { label, note: reason }, submit },
+      { paneId, dialog: { label, note: reason }, submit, ...opts },
     );
+  }
+
+  /** `key_locker forget_tag` (internal #281): erase one kept tag. Returns whether it existed. */
+  forgetTag(paneId: string, tag: string): boolean {
+    return this.keptTags.forget(paneId, tag);
+  }
+
+  /** `key_locker list` (internal #281): kept tag NAMES per pane, never ids or secrets. */
+  keptTagNames(): Record<string, string[]> {
+    return this.keptTags.names();
+  }
+
+  /** `key_locker list`: the kept tags marked "Don't ask again", per pane (names only). */
+  noConfirmTagNames(): Record<string, string[]> {
+    return this.keptTags.noConfirmNames();
   }
 
   /** A launched pane is REUSABLE only if it is alive (classic: live console window, hwnd-direct; wt: the
@@ -366,6 +421,8 @@ export class KeyLockerWiring {
     // resolveBinding/confirmInjection/injectPane can reject through `withHost`) would otherwise become an
     // unhandledRejection → `server-windows.ts` `shutdown(1)` = ALL tools down (Opus W-4b P1). A swallowed poll
     // just re-polls next tick — bounded-safe, the fill-failure north-star. Never crash the server for a fill.
+    // internal #283: how each arm ends, and a poll that threw, is reported by the driver itself
+    // (`onArmEnded`, once per arm) and written to the diagnostic log there.
     for (const paneId of this.driver.armedPaneIds()) void this.driver.poll(paneId).catch(() => {});
   }
 
@@ -386,13 +443,16 @@ export class KeyLockerWiring {
       // user `key_locker` write (Codex W-4b). Fresh-loaded per op, so a stale row is just reported no-match.
       resolveBinding: (k) => this.bindings().resolve(k, { prune: false }),
       bindBinding: (k, id, meta) => this.bindings().bind(k, id, meta),
+      unbindBinding: (k) => { this.bindings().unbind(k); },
       confirmPolicyFor: (k) => this.bindings().getPolicy(k),
       isNever: (k) => this.nevers().has(k),
       onNever: (k) => this.nevers().add(k),
 
       // The dialog names the binding (its display URI — dispatched-command-derived, never prompt text).
-      capture: (id, b) => m.withHost((h) => h.capture(id, { label: formatBindingUri(b) })).then((r) => ({ captured: r.captured })),
+      // internal #342: "pending" — held in the helper's memory until [Save] (persistSecret).
+      capture: (id, b) => m.withHost((h) => h.capture(id, { label: formatBindingUri(b), purpose: "pending" })).then((r) => ({ captured: r.captured })),
       deleteSecret: (id) => m.withHost((h) => h.delete(id)).then(() => undefined),
+      persistSecret: (id) => m.withHost((h) => h.persist(id)),
       injectPane: (anchor, binding, opaqueId, submit) => this.injectPane(anchor, binding, opaqueId, submit),
       // gap4 confirm/offer: the W-3.5 secret-free `prompt` verb (label-only). `confirm` → fill vs decline.
       confirmInjection: (b) => m.withHost((h) => h.prompt("confirm", formatBindingUri(b))).then((c) => c === "autofill"),
@@ -411,6 +471,11 @@ export class KeyLockerWiring {
       // (poll early-decline + injectPane backstop). "background" origin = diagnostic log per
       // refusal, no balloon (plan §3.2 — the dropped prompt stays visible in the pane).
       checkFailsafe: () => checkFailsafe("background"),
+
+      // internal #281: a closed (or re-anchored) pane takes its kept fill_once tags with it.
+      onPaneForgotten: (paneId) => this.keptTags.dropPane(paneId),
+      // internal #283: every end of a pane's arm, wherever the driver clears it, to the diagnostic log.
+      onArmEnded: (paneId, end) => writePollEvent(armEndEvent(paneId, end)),
     };
   }
 
@@ -422,7 +487,8 @@ export class KeyLockerWiring {
     return this.manager.withHost((h) => inject(h, binding, opaqueId, "pane", target));
   }
 
-  /** S-B readPromptTail: resolve the pane's title (substring-unique or null → decline) → read → classify.
+  /** S-B readPromptTail: read the pane by paneId (a classic pane by its handle, a wt pane by its pinned nonce
+   *  title; gone ⇒ null ⇒ decline — internal #331 / #337) → classify.
    *  Stricter than a bare `isSecretInputPrompt` for the INJECT trigger: also require the cursor row to END IN A
    *  COLON. A real hidden-input prompt (`[sudo] password for alice:`, `Enter passphrase:`, `Password:`) ends in
    *  `:`; a COMMAND ECHO / OUTPUT that merely ends in a credential word (`sudo tail -f /tmp/password`, cached
@@ -430,9 +496,9 @@ export class KeyLockerWiring {
    *  into the running process (Codex W-4b disclosure). A colon-less real prompt is rare ⇒ it declines and the
    *  human types it (never a wrong-inject). A proper echo-off detector is the robust follow-up (OQ-W-17-bis). */
   private async readPromptTail(paneId: string): Promise<PromptVerdict | null> {
-    const title = resolvePaneTitle(paneId);
-    if (title === null) return null; // ambiguous / vanished title ⇒ decline (never read a same-title sibling)
-    const raw = await readTerminalRaw(title);
+    // internal #331 / #337: a classic pane is read by its hwnd (never a same-title sibling, whatever its title);
+    // a wt pane by its pinned nonce tab title. Null ⇒ gone / inactive tab ⇒ decline.
+    const raw = await readTerminalRawByPaneId(paneId);
     if (raw === null) return null;
     const line = lastNonEmptyPromptLine(raw.text);
     const isCredentialPrompt = line !== null && /:\s*$/.test(line) && isSecretInputPrompt(raw.text);
@@ -452,18 +518,14 @@ export class KeyLockerWiring {
     const deadline = Date.now() + AUTH_SETTLE_MS;
     let last = { tail: "", stillHiddenPrompt: true };
     for (;;) {
-      // RE-RESOLVE the title EACH iteration (Codex W-4b): an interactive login (ssh) updates the console title
-      // AFTER auth, so a title cached before the loop would stop resolving mid-poll → the correct secret would
-      // false-reject as auth_rejected. Re-resolving keeps the read bound to the pane across the change (a wt
-      // pane's nonce title is PINNED, so it re-resolves iff the tab is still active — E6).
-      const title = resolvePaneTitle(paneId);
-      if (title !== null) {
-        const raw = await readTerminalRaw(title);
-        if (raw !== null) {
-          const stillHiddenPrompt = isSecretInputPrompt(raw.text);
-          last = { tail: raw.text, stillHiddenPrompt };
-          if (!stillHiddenPrompt) return last; // prompt cleared → settled (accepted iff no denial line)
-        }
+      // Read by paneId each iteration (Codex W-4b, internal #331 / #337): an interactive login (ssh) changes the
+      // console title AFTER auth; a classic pane is read by its handle, so the change does not matter, and a wt
+      // pane's nonce title is PINNED (it reads iff the tab is still active — E6).
+      const raw = await readTerminalRawByPaneId(paneId);
+      if (raw !== null) {
+        const stillHiddenPrompt = isSecretInputPrompt(raw.text);
+        last = { tail: raw.text, stillHiddenPrompt };
+        if (!stillHiddenPrompt) return last; // prompt cleared → settled (accepted iff no denial line)
       }
       if (Date.now() >= deadline) return last; // still prompting at timeout → stillHiddenPrompt:true → reject
       await sleep(AUTH_POLL_MS);
@@ -473,8 +535,8 @@ export class KeyLockerWiring {
   /** Mode-A runToExit (gap6): OBSERVE the already-run command's exit — send an EPILOGUE-ONLY probe (never the
    *  command) with `notifyDispatch:false`, poll for its echo-immune sentinel, return the exit code. */
   private async runToExit(paneId: string, isRemote: boolean): Promise<ExitCompletion> {
-    const title = resolvePaneTitle(paneId);
-    if (title === null) return { reason: "probe_error:no_title" };
+    // internal #331 / #337: the probe goes by paneId — a classic pane to its own window by handle
+    // (findTerminalWindowByPaneId), so a same-titled sibling neither blocks it nor receives it.
     const shell: ExitShell = isRemote ? "bash" : "powershell";
     const nonce = generateExitNonce();
     const probe = buildExitProbe(shell, nonce);
@@ -494,7 +556,7 @@ export class KeyLockerWiring {
     let sendResult: ToolResult;
     try {
       sendResult = await terminalSendHandler({
-        windowTitle: title, input: probe, method, pressEnter: true,
+        paneId, input: probe, method, pressEnter: true,
         focusFirst: false, restoreFocus: false, preferClipboard: false, pasteKey: "auto",
         trackFocus: false, settleMs: 0, notifyDispatch: false,
       });
@@ -508,15 +570,12 @@ export class KeyLockerWiring {
     if (!sendSucceeded(sendResult)) return { reason: "probe_error:send_rejected" };
     const deadline = Date.now() + EXIT_PROBE_MS;
     for (;;) {
-      // RE-RESOLVE the title each read (Codex W-4b): the ran command may have changed the console title; the
-      // probe was already sent to the send-time window, but the READ must track the pane's current title.
-      const rtitle = resolvePaneTitle(paneId);
-      if (rtitle !== null) {
-        const raw = await readTerminalRaw(rtitle);
-        if (raw !== null) {
-          const m = parseExitSentinel(raw.text, nonce, shell);
-          if (m.matched) return { reason: "exited", exitCode: m.exitCode };
-        }
+      // Read by paneId each time (Codex W-4b, internal #331 / #337): the ran command may have changed the console
+      // title; a classic pane is read by its handle, a wt pane by its pinned nonce title.
+      const raw = await readTerminalRawByPaneId(paneId);
+      if (raw !== null) {
+        const m = parseExitSentinel(raw.text, nonce, shell);
+        if (m.matched) return { reason: "exited", exitCode: m.exitCode };
       }
       if (Date.now() >= deadline) return { reason: "timeout" };
       await sleep(EXIT_POLL_MS);

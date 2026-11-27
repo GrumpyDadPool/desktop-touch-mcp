@@ -23,7 +23,7 @@ npx -y @harusame64/desktop-touch-mcp
 - **🛑 できない操作は「できた」と言わない** — 指定した欄に届かない入力、ダイアログに塞がれた窓、閉じた窓、別の仮想デスクトップの窓には、何も送らずに断り、理由と次の手を返します。`hwnd` で指した操作は、同じ題名の別の窓には届きません。
 - **🌐 深い窓まで読む（v2.1）** — UI Automation を深さ 64・500 要素まで読みます。2.0 では「読めない」と答えていた Chrome・Edge・VS Code のページ、値が欠けていた Explorer と設定、Word の本文が読めて、操作できます（例: Chrome のページは 6 要素・387 ms → 45 要素・186 ms）。
 - **🎯 Set-of-Marks（SoM）ビジュアルフォールバック** — ゲーム・RDP・アクセシビリティの木を持たないアプリなど、UIA が見えない窓でも、`desktop_discover` と `screenshot(detail="text")` が Hybrid Non-CDP パイプラインに切り替えます。Rust 画像前処理 → Windows OCR → クラスタリング → 赤い枠線 + 番号バッジ（`[1]`、`[2]`…）付き PNG を生成し、`clickAt` 座標付きの要素リストを返します。CDP 不要。
-- **⌨️ 裏からの入力が届かない窓にも打つ** — Windows Terminal には毎回利用者に訊いてから貼り付けます（MCP の elicitation に対応したクライアントを stdio で）。Word の本文には、Word が前面でも裏でもキャレット位置に打ちます。
+- **⌨️ 裏からの入力が届かない窓にも打つ** — Windows Terminal には、`desktop_act` は毎回利用者に訊いてから（MCP の elicitation に対応したクライアントを stdio で）、`terminal` と `keyboard` はタブを確かめてから貼り付けます。Word の本文には、Word が前面でも裏でもキャレット位置に打ちます。
 - **🔐 Key Locker — SSH / sudo のパスワードをターミナルが自動入力** — 認証情報はロッカー自身のセキュアダイアログに一度だけ入力して、この PC 上に暗号化保存（Windows DPAPI）— アシスタントには一切見えません。以後は `key_locker(action='launch_console')` で開いたコンソールで `ssh` / `sudo` を実行するだけで、隠しパスワードプロンプトに自動入力されます（既定では入力毎に確認あり）。詳細は [Key Locker](docs/guide.ja.md#key-locker-ターミナル認証情報の自動入力) 参照。
 - **⚡ Rust ネイティブコア** — UIA ブリッジと画像差分を Rust（`napi-rs` + `windows-rs`）のネイティブアドオンで実装。UIA は専用スレッドから COM で直接呼び、PowerShell を起動しません。画像差分は SSE2 SIMD。アドオンが無い環境では、全関数が PowerShell に透過フォールバックします。npm ランチャーは、入れた版に対応する GitHub Release だけを取得し、Windows 用 zip を検証してから展開します。
 - **LLM ネイティブ設計** — 人間の操作を模倣するのではなく、「LLM がいかにコンテキストを消費せず高速に動けるか」を前提に設計。`run_macro` による複数操作の一括実行（API 往復の削減）と、**MPEG P-frame 方式のレイヤー差分** (`diffMode`) を組み合わせることで、無駄な画像転送や推論ループを極限まで削ぎ落とす。
@@ -46,6 +46,7 @@ npx -y @harusame64/desktop-touch-mcp
 | OS | Windows 10 / 11 (64-bit)。**Apple Silicon の macOS 14 以降は機能を絞ったプレビュー（ツール4つのみ）** — [macOS（プレビュー）](#macosプレビュー) を参照 |
 | Node.js | v20 以上推奨 (v22+ で動作確認済み) — **開発と試験の実行には `^22.12 || ^24 || >=26`**（#658 以降の試験の走り手の範囲。23 や 25 のような奇数メジャーは外れる） |
 | PowerShell | 5.1 以上 (Windows 標準同梱) — Rust ネイティブエンジン不在時のフォールバック用 |
+| .NET | .NET 10 デスクトップ ランタイム (x64)。同梱の補助プログラム（OCR、キーロッカー、コンソール窓への裏からの入力）が使う。無いと OCR とキーロッカーは動かず、コンソール窓への裏からの入力は従来の方式に戻る（同じ文字の連続が欠けることがある） |
 | Claude CLI | `claude` コマンドが使えること |
 
 > **注意:** nut-js のネイティブバインディングは Visual C++ 再頒布可能パッケージを必要とします。  
@@ -176,7 +177,7 @@ npm run build
 
 > **機能を絞ったプレビューです。** macOS 版のツールは4つだけで、Windows 版のごく一部です。挙動はリリースのあいだに変わることがあります。
 
-Apple Silicon の Mac（macOS 14 以降）では、同じ `npx` で macOS 用のサーバーが起動します。使えるツールは `desktop_state`・`desktop_discover`・`desktop_act`（押す・文字の置き換え／追記）・`screenshot`（ウィンドウ1枚）の4つです。ほかのツールは Windows 専用で、macOS では一覧に出ません。
+Apple Silicon の Mac（macOS 14 以降）では、同じ `npx` で macOS 用のサーバーが起動します。使えるツールは `desktop_state`・`desktop_discover`・`desktop_act`（押す・Finder のサイドバーの場所を開く・文字の置き換え／追記）・`screenshot`（ウィンドウ1枚）の4つです。ほかのツールは Windows 専用で、macOS では一覧に出ません。
 
 - サーバーを動かすアプリ（ターミナル、iTerm、VS Code、Claude アプリなど）に、システム設定 › プライバシーとセキュリティ で **アクセシビリティ** を、ウィンドウのタイトルとスクリーンショットには **画面収録** も許可してください。最近の macOS では名前が変わっていることがあります（macOS 27 では「デバイスの制御とデータへのアクセス」と「画面収録とシステムオーディオ録音」）。次のコマンドで、それぞれの画面を直接開けます:
   ```bash
@@ -206,7 +207,7 @@ Apple Silicon の Mac（macOS 14 以降）では、同じ `npx` で macOS 用の
 | `screenshot` | 複数のモードでキャプチャ：`detail='text'`（UIA/OCR）・`diffMode`（P-frame）・`dotByDot`（1:1）・`mode='background'`。画像は毎回インライン展開せず、保存した画像への安価なリンク `screenshot://by-ref/{id}` を返す。 |
 | `screenshot_query` / `screenshot_gc` | by-ref リンクの裏にあるディスクキャッシュを見る・掃除する。`screenshot_query` はピクセルを読み直さずに一覧を返し、`screenshot_gc` は保持ポリシーで領域を空ける（既定は dry-run）。 |
 | `workspace_snapshot` | 全ウィンドウのサムネイルと UI の要約を 1 回で取得し、作業の状況をつかむ。 |
-| `server_status` | ネイティブエンジンの状態と、有効になっている機能を診断する。 |
+| `server_status` | ネイティブエンジンの状態と、有効になっている機能を診断する。動いている版（`version`）も返す。 |
 
 ### ⌨️ 入力・操作
 | ツール | 概要 |
@@ -233,7 +234,7 @@ Apple Silicon の Mac（macOS 14 以降）では、同じ `npx` で macOS 用の
 | `workspace_launch` | アプリを起動し、新しいウィンドウ（HWND）を自動で見つける（ローカライズされたタイトルにも対応）。 |
 | `run_macro` | 最大 50 の操作を 1 往復にまとめて実行する。 |
 | `clipboard` / `notification_show` | システムのテキストのやりとりと、利用者への通知。 |
-| `key_locker` | ターミナルが自動入力する認証情報（SSH 鍵のパスフレーズ、sudo / ログインパスワード）を管理。秘密情報はロッカー自身のセキュアダイアログに一度だけ入力し、この PC 上で暗号化保存（Windows DPAPI）— アシスタントには一切見えない。`action='launch_console'` で自動入力対応コンソールを起動（返る `paneId` を `terminal` に渡して `ssh`/`sudo` を流す）、`save` / `list` / `forget` / `set_policy` / `status` で登録を管理。`fill_once` は自動入力が扱わないプロンプトに、利用者が入力したパスワードを一度だけ入れる（保存しない）。自動入力と `fill_once` は `launch_console` で開いたコンソールでのみ動く。`DESKTOP_TOUCH_DISABLE_KEY_LOCKER=1` で無効化。 |
+| `key_locker` | ターミナルが自動入力する認証情報（SSH 鍵のパスフレーズ、sudo / ログインパスワード）を管理。秘密情報はロッカー自身のセキュアダイアログに一度だけ入力し、この PC 上で暗号化保存（Windows DPAPI）— アシスタントには一切見えない。`action='launch_console'` で自動入力対応コンソールを起動（返る `paneId` を `terminal` に渡して `ssh`/`sudo` を流す）、`save` / `list` / `forget` / `set_policy` / `status` で登録を管理。`fill_once` は自動入力が扱わないプロンプトに、利用者が入力したパスワードを一度だけ入れる（保存しない。`tag` を付けるとその pane が閉じるまでメモリに保持し、次回からは Fill / Cancel の確認だけになる）。自動入力と `fill_once` は `launch_console` で開いたコンソールでのみ動く。`DESKTOP_TOUCH_DISABLE_KEY_LOCKER=1` で無効化。 |
 
 ### 📊 Office（Excel）
 | ツール | 概要 |
@@ -308,3 +309,5 @@ mouse_click(x, y, origin?, scale?)    → 最終手段。dotByDot screenshot の
 ## ライセンス
 
 MIT
+
+無保証です。テレメトリーは送りません。送るもの・手元に残すものは[プライバシーポリシー](https://harusame64.github.io/desktop-touch-mcp/articles/privacy.html)（英語）に、脆弱性の報告先は[セキュリティポリシー](https://github.com/Harusame64/desktop-touch-mcp/blob/main/SECURITY.md)にあります。

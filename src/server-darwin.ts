@@ -67,10 +67,11 @@ if (!nativeMac) {
         "It needs Accessibility permission (and Screen Recording for window titles and screenshots) for the app that runs this server.",
         "1. desktop_state — orient: frontmost app, focused window/element, attention",
         "2. desktop_discover — find actionable entities (returns a lease each)",
-        "3. desktop_act(lease, action) — press, or replace a text field's value; the foreground is not taken",
+        "3. desktop_act(lease, action) — press, open a Finder sidebar entry (invoke), or replace a text field's value; the foreground is not taken",
         "4. desktop_state / desktop_discover — confirm",
-        "screenshot(windowTitle?) — one window as PNG, when pixels are needed (Screen Recording permission)",
-        "Discover right before each act. entity_not_found from desktop_act means the window changed since the discover, or the element is gone or no longer what was read: nothing was done; discover again.",
+        "screenshot(windowTitle? | windowId?) — one window as PNG, when pixels are needed (Screen Recording permission)",
+        "A window can be targeted by its windowId (desktop_state windows[]) instead of its title: the id stays the same when the app retitles the window.",
+        "Discover right before each act, and act with a lease from the latest discover of that window: an older one answers lease_generation_mismatch. entity_not_found from desktop_act means the window changed since the discover, or the element is gone or no longer what was read: nothing was done; discover again. executor_failed whose detail says the press or write may have happened (it was sent, then the app answered an error — a button that closes its window does): discover or desktop_state first, and do not press it again.",
       ].join("\n"),
     }
   );
