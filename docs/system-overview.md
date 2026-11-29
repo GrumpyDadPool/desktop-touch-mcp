@@ -906,16 +906,19 @@ Unified scroll dispatcher that handles the cases where `scroll(action='to_elemen
 |---|---|
 | Virtualised list (TanStack, React Virtualized) | TanStack API → `data-index` DOM → proportional bisect (≤6 iterations) |
 | Nested scroll containers | Walks ancestor chain (CDP or UIA), scrolls outer → inner |
-| Sticky header occlusion | Detects fixed/sticky header overlap, compensates `scrollTop` |
-| `overflow:hidden` ancestor | Returns `OverflowHiddenAncestor` error; `expandHidden:true` scrolls inside it anyway, without changing the page's CSS |
+| A fixed or sticky band at the window's edge (a site's top bar, a cookie banner) covering the target's top or bottom edge | Scrolls the target's nearest scroller that has room just far enough to clear it; `occludedBy` names the band, the box, the px it moved and whether the band still covers it. A full-window veil is left alone |
+| `overflow:hidden` box in the way | Returns `OverflowHiddenAncestor` only when none of the target is in the view of a hidden box with room to scroll, of `body` as the page's own scroll box, or of a page locked by `html`/`body` `overflow:hidden` (judged where the auto scrollers below would bring it), so one of them would have to scroll (internal #437). The answer names the box (`context.box`, `boxKind` box/body/page, `axis`) and the next step: close an open dialog, use the page's own control, or pass `expandHidden:true`, which scrolls anyway without changing the page's CSS. A hidden box that clips nothing, or shows part of the target, is not refused. On a page locked up and down, `scrollIntoView` aligns `nearest` (with a warning), so a target the window shows does not move it |
 | Ancestor that cuts the target off (`overflow:clip`, `clip-path`, `contain:paint`, or a box not scrolled far enough) | Returns `TargetClipped` instead of `in-view` when the target is inside the window but none of it is on screen (the browser's IntersectionObserver decides) |
+| Target left outside the window (in an `overflow:clip` box, placed outside by `position:fixed` or a transform, or the page too short to scroll that far) | Returns `TargetOutOfView`; `context.scrolled` says whether anything on the page moved. On each axis a target counts as in view when at least half of it is shown, or half the window for a target larger than it, so a target taller than the window that fills it is in view |
 | No CDP/UIA (image-only) | Win32 `GetScrollInfo` + scrollbar-strip pixel sampling + dHash binary-search |
 
 **Scroll verification:** `verifyWithHash:true` (auto-enabled for image path) computes a 64-bit perceptual hash before and after each attempt — if Hamming distance < 5, the page didn't move (virtual scroll boundary or swallowed input). Reported as `scrolled:false`.
 
 **Unified response:** `{ ok, path:"cdp"|"uia"|"image", attempts, pageRatio, scrolled, ancestors[], viewportPosition, occludedBy?, warnings? }`
 
-`pageRatio` (0..1): normalised vertical position of the target element on the full page (0 = top, 1 = bottom).
+On the CDP path, `scrolled` compares the scroll offsets of the target's boxes and the window before and after; it is `true` with a warning when that cannot be read.
+
+`pageRatio` (0..1): normalised vertical position of the target element on the full page (0 = top, 1 = bottom). The page is, of the document and the boxes holding the target that scroll on y and show at least half the window's height (an app shell such as `#app{overflow:auto}`; body as its own scroll box, overflow:hidden included), the one with the most room to scroll (internal #437).
 
 **Scroll resolution priority:** `strategy:"auto"` (default) tries CDP → UIA → image in order, falling through on failure or no-op.
 
@@ -933,7 +936,7 @@ scroll(action='smart')({target: 'readme section', windowTitle: 'MyApp', strategy
 scroll(action='smart')({target: '#footer-nav'})  # detects and compensates automatically
 ```
 
-`pageRatio` is also emitted per-element by `browser_overview` (injected JS now computes `(scrollY + rect.top) / scrollHeight`).
+`pageRatio` is also emitted per-element by `browser_overview`, from the element's centre, against the same page (`src/tools/_page-frame-js.ts`). `desktop_state` `includeDocument` keeps `scroll` as the document's and adds `pageScroll {box, y, maxY}` when the content at the window's centre scrolls in such a box instead (an overflow:hidden box only once scrolled; internal #439).
 
 ---
 

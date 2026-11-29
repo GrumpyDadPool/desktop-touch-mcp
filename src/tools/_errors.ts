@@ -210,9 +210,9 @@ const SUGGESTS: Record<string, string[]> = {
     "Verify the target is actually a scrollable container",
   ],
   OverflowHiddenAncestor: [
-    "A parent element has overflow:hidden which silently swallows scroll input",
-    "Pass expandHidden:true to scroll inside it anyway (the page's CSS is not changed)",
-    "Or click an expand/collapse control on the page to reveal the content first",
+    "An overflow:hidden box, or a page locked by html/body overflow:hidden, would have to scroll to show the target; a person could not scroll it",
+    "If a dialog, menu or drawer is open, close it first; or use the page's own control (a next or expand button, a tab) to reveal the content",
+    "Pass expandHidden:true to scroll anyway (the page's CSS is not changed)",
   ],
   VirtualScrollExhausted: [
     "The virtualised list did not reach the target after retryCount attempts",
@@ -222,6 +222,12 @@ const SUGGESTS: Record<string, string[]> = {
   // internal #423: scroll(action:'smart') brought the target inside the window, but an ancestor cuts it off.
   TargetClipped: [
     "None of the target is on screen: an ancestor cuts it off (overflow:clip, clip-path and contain:paint cannot be scrolled; an overflow box may not have scrolled far enough)",
+    "Reveal it the way a person would, with the page's own control (a carousel's next button, a tab, an expand toggle), then scroll again",
+  ],
+  // internal #433: scroll(action:'smart') left the target outside the window.
+  TargetOutOfView: [
+    "The scroll did not bring it in: it may sit in an overflow:clip box, position:fixed or a transform may place it outside the window, or the page is too short to scroll that far (context.scrolled says whether anything moved)",
+    "After a virtual-list scroll (virtualIndex), only the list moved: scroll the window to the list first, then scroll again",
     "Reveal it the way a person would, with the page's own control (a carousel's next button, a tab, an expand toggle), then scroll again",
   ],
   GuardFailed: [

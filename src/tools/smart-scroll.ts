@@ -4,7 +4,8 @@ import {
   evaluateInTab,
   getScrollAncestorsCdp,
   setScrollPositionCdp,
-  detectStickyHeaderCdp,
+  clearCoverBandCdp,
+  findHiddenScrollersCdp,
   scrollVirtualListCdp,
   resolveTabId,
 } from "../engine/cdp-bridge.js";
@@ -27,6 +28,7 @@ import {
 import { captureWindowRawAndHash, getCachedRaw } from "../engine/layer-buffer.js";
 import { getCdpPort } from "../utils/desktop-config.js";
 import { ok } from "./_types.js";
+import { PAGE_FRAME_JS } from "./_page-frame-js.js";
 import type { ToolResult } from "./_types.js";
 import { failWith, failArgs, failCode, getSuggestsForCode } from "./_errors.js";
 import { coercedBooleanWithDefault } from "./_coerce.js";
@@ -84,7 +86,7 @@ export const smartScrollSchema = {
     "Total row count in a virtualised list. Required when virtualIndex is set."
   ),
   expandHidden: coercedBooleanWithDefault(false).describe(
-    "Scroll the target into view even inside overflow:hidden ancestors (refused by default: such content may be hidden on purpose). The page's CSS is not changed."
+    "Scroll even when an overflow:hidden box, or a page locked by html/body overflow:hidden (an open dialog does this), would have to move to show the target (refused by default: a person cannot scroll it). The page's CSS is not changed."
   ),
   hint: z.enum(["above", "below", "left", "right"]).optional().describe(
     "Scroll direction hint for binary-search (image path). Seeds lo/hi bounds to reduce attempts."
@@ -97,6 +99,59 @@ export const smartScrollSchema = {
 
 function isSelectorLike(target: string): boolean {
   return /^[#.[a-zA-Z]/.test(target.trim());
+}
+
+/**
+ * internal #433 — the scroll offsets of every box that holds the target (its composed ancestors, across shadow roots
+ * and slots), followed by the window's. `scrolled` compares a read before the scrolls with one after them: the CDP road
+ * used to answer scrolled:true whatever moved, and win2 measured it saying so when nothing on the page had moved (a
+ * target in an overflow:clip box, position:fixed outside the window, a transform). Null when the target is not found or
+ * the read fails.
+ */
+async function readHolderOffsets(target: string, tab: string, port: number): Promise<number[] | null> {
+  const expr = `
+(function() {
+  const sel = ${JSON.stringify(target)};
+  const isRoot = sel === 'body' || sel === 'html';
+  const el = isRoot ? (document.scrollingElement || document.documentElement) : document.querySelector(sel);
+  if (!el) return null;
+  // Read through the prototypes' own getters, and the walk capped: a form whose control is named parentNode,
+  // assignedSlot or scrollTop shadows the form's own, and a walk by the page's properties could loop forever (as the
+  // ancestor walk did, /code-review on #1020).
+  const get = function(proto, name) { return Object.getOwnPropertyDescriptor(proto, name).get; };
+  const pn = get(Node.prototype, 'parentNode'), slot = get(Element.prototype, 'assignedSlot');
+  const host = get(ShadowRoot.prototype, 'host');
+  const top = get(Element.prototype, 'scrollTop'), left = get(Element.prototype, 'scrollLeft');
+  const out = [];
+  for (let n = el, steps = 0; n && steps < 10000; steps++) {
+    if (n instanceof Element) {
+      out.push(top.call(n), left.call(n));
+      n = slot.call(n) || pn.call(n);
+    } else if (n instanceof ShadowRoot) {
+      n = host.call(n);
+    } else {
+      n = null;
+    }
+  }
+  out.push(window.scrollY, window.scrollX);
+  return out;
+})()`;
+  try {
+    const r = await evaluateInTab(expr, tab, port);
+    return Array.isArray(r) && r.every((v) => typeof v === "number") ? r as number[] : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether anything moved between two reads of `readHolderOffsets`. Undefined when that cannot be told: a read failed,
+ * or the page re-rendered the target into another chain of boxes between them.
+ */
+function holdersMoved(before: number[] | null, after: number[] | null): boolean | undefined {
+  if (before === null || after === null || before.length !== after.length) return undefined;
+  // scrollTop is fractional on a scaled display or a zoomed page: a 0.8px move is a move (/code-review).
+  return before.some((v, i) => Math.abs(v - after[i]!) > 0.01);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -127,13 +182,35 @@ async function tryCdp(params: {
     const { ancestors, warnings: ancWarn } = await getScrollAncestorsCdp(target, tab, port, maxDepth);
     warnings.push(...ancWarn);
 
-    // Overflow:hidden check
-    const hiddenAncestors = ancestors.filter(a => a.isHidden);
-    if (hiddenAncestors.length > 0 && !expandHidden) {
-      return failWith(
-        `OverflowHiddenAncestor: '${hiddenAncestors[0]?.cssSelectorPath}' has overflow:hidden`,
-        "scroll(action='smart')",
-        { target, expandHidden }
+    // Overflow:hidden check (internal #437): refused only when none of the target is in the view of a hidden box with
+    // room, of body as the page's own scroll box, or of a locked window, so one of them would have to scroll. A box that holds it without clipping it (news.ycombinator.com's td.title) is not in
+    // the way; a page locked by html's or body's overflow:hidden is, though the ancestor walk above skips body and html.
+    // The answer says which box, and what the caller can do next.
+    const hidden = await findHiddenScrollersCdp(target, tab, port, inline, expandHidden);
+    const inTheWay = hidden.blocking[0];
+    if (inTheWay && !expandHidden) {
+      const lockedPage = inTheWay.kind === "page" && inTheWay.axis === "y";
+      return failCode(
+        "OverflowHiddenAncestor",
+        lockedPage
+          ? `The page cannot scroll ('${inTheWay.box}' has overflow:${inTheWay.value}), and the target is outside the window. A person usually could not scroll to it either.`
+          : inTheWay.kind === "page"
+            ? `The page cannot scroll sideways ('${inTheWay.box}' has overflow-x:${inTheWay.value}), and the target is off to the side. A person usually could not scroll to it either.`
+            : inTheWay.kind === "body"
+              ? `'body' has overflow:hidden and is the box that scrolls this page; the target is outside its view, so it would have to scroll. A person usually could not scroll it.`
+              : `'${inTheWay.box}' has overflow:hidden and the target is outside its view, so it would have to scroll. A person usually could not scroll it.`,
+        {
+          suggest: lockedPage
+            ? [
+                "An open dialog, menu or drawer often locks the page like this: if one is open, close it first, then scroll again",
+                "Pass expandHidden:true to scroll the page anyway (the page's CSS is not changed)",
+              ]
+            : [
+                "Use the page's own control that brings it into view (a next or expand button, a tab), then scroll again",
+                `Or pass expandHidden:true to scroll inside '${inTheWay.box}' anyway (the page's CSS is not changed)`,
+              ],
+          context: { target, expandHidden, box: inTheWay.box, boxKind: inTheWay.kind, axis: inTheWay.axis },
+        },
       );
     }
 
@@ -145,12 +222,20 @@ async function tryCdp(params: {
     // for the scroll instead was worse (/code-review): an inline overflow-y or !important came back wrong,
     // Windows' classic scrollbars rewrapped the layout the answer was read in, and two calls in one tab undid
     // each other's changes.
-    if (expandHidden && hiddenAncestors.length > 0) {
+    if (expandHidden && hidden.blocking.length > 0) {
       // Said as the permission it is, not as a scroll done: nothing here measures whether the hidden box moved (a
       // box of height 0 does not), and the virtual-list road does not run scrollIntoView (/code-review).
-      const names = hiddenAncestors.map((a) => `'${a.cssSelectorPath}'`).join(", ");
+      const names = hidden.blocking.map((h) => `'${h.box}'`).join(", ");
       warnings.push(`expandHidden: scrolling allowed inside overflow:hidden ancestor(s) ${names}; the page's CSS is not changed`);
     }
+
+    // On a page locked up and down (an open dialog), a centring scrollIntoView would move the window for a target it
+    // already shows. 'nearest' leaves it where it is, and still scrolls the auto boxes that hold the target.
+    const block = !expandHidden && hidden.pageLocked ? "nearest" : inline;
+    if (block !== inline) warnings.push(`Aligned 'nearest' instead of '${inline}': the page is locked by overflow:hidden, and a '${inline}' scroll would move it`);
+
+    // Read before anything below scrolls: `scrolled` in the answer compares it with a read after (internal #433).
+    const offsetsBefore = await readHolderOffsets(target, tab, port);
 
     // Virtual list
     const virtualAncestors = ancestors.filter(a => a.isVirtualized);
@@ -164,7 +249,8 @@ async function tryCdp(params: {
       }
     } else {
       // Layer-by-layer: outer → inner ancestors, then final scrollIntoView
-      for (const ancestor of ancestors.filter(a => !a.isHidden)) {
+      // An axis set to overflow:hidden is not scrolled here without expandHidden, though its other axis is auto (#437).
+      for (const ancestor of ancestors.filter(a => !a.isHidden && (expandHidden || a.overflowY !== "hidden"))) {
         // Calculate desired scrollTop so the element ends up at `inline` position
         const targetScrollTop = Math.max(0, ancestor.scrollTop + (ancestor.scrollHeight - ancestor.clientHeight) * 0.5);
         await setScrollPositionCdp(ancestor.cssSelectorPath, targetScrollTop, ancestor.scrollLeft, tab, port);
@@ -190,7 +276,7 @@ async function tryCdp(params: {
     : document.querySelector(target);
   if (!el) return { ok: false, error: isRoot ? 'No scrolling element' : 'Element not found' };
   if (!isRoot) {
-    el.scrollIntoView({ block: ${JSON.stringify(inline)}, inline: 'nearest', behavior: 'instant' });
+    el.scrollIntoView({ block: ${JSON.stringify(block)}, inline: 'nearest', behavior: 'instant' });
   }
   const r = el.getBoundingClientRect();
   return { ok: true, viewportTop: Math.round(r.top), viewportBottom: Math.round(r.bottom) };
@@ -203,22 +289,34 @@ async function tryCdp(params: {
       }
     }
 
-    // Sticky header check
-    const headerCheck = await detectStickyHeaderCdp(target, tab, port);
-    let occludedBy: { header?: boolean } | undefined;
-    if (headerCheck.occluded) {
-      occludedBy = { header: true };
-      // Shift scrollTop to compensate
-      const headerHeight = headerCheck.headerRect?.height ?? 56;
-      const shiftExpr = `
-(function() {
-  const el = document.querySelector(${JSON.stringify(target)});
-  if (!el) return;
-  const scrollEl = el.parentElement;
-  if (scrollEl) scrollEl.scrollTop -= ${headerHeight + 8};
-})()`;
-      try { await evaluateInTab(shiftExpr, tab, port); } catch { /* ignore */ }
-      warnings.push(`Sticky header occlusion detected (height ~${headerHeight}px), scrolled an extra ${headerHeight + 8}px`);
+    // internal #436 — a fixed or sticky band at the window's edge (a site's top bar, a cookie banner) covering the
+    // target's edge: scroll the target's nearest scroller with room just far enough to clear it, and say what moved.
+    const band = await clearCoverBandCdp(target, tab, port, expandHidden);
+    let occludedBy: {
+      header: true; side?: "top" | "bottom"; by?: string; box?: string; movedPx?: number; stillCovered?: boolean;
+      nowCovered?: "top" | "bottom"; nowCoveredBy?: string;
+    } | undefined;
+    if (band.covered) {
+      occludedBy = {
+        header: true, side: band.side, by: band.cover,
+        ...(band.box !== undefined && { box: band.box, movedPx: band.movedPx }), stillCovered: band.stillCovered === true,
+        ...(band.nowCovered !== undefined && { nowCovered: band.nowCovered, nowCoveredBy: band.nowCoveredBy }),
+      };
+      const by = `a ${band.side} band '${band.cover}'`;
+      const moved = band.movedPx ?? 0;
+      if (band.box === undefined) {
+        warnings.push(`The target's ${band.side} edge is under ${by}, and no box around it could scroll to clear it`);
+      } else if (moved === 0) {
+        // The box had room, and the page put it back (scroll-snap, a scroll handler) (/code-review).
+        warnings.push(`The target's ${band.side} edge is under ${by}: '${band.box}' was scrolled to clear it, and did not move`);
+      } else {
+        warnings.push(`The target's ${band.side} edge was under ${by}: scrolled '${band.box}' ${moved}px to clear it`);
+        if (band.nowCovered !== undefined) {
+          warnings.push(`That scroll put the target's ${band.nowCovered} edge under a ${band.nowCovered} band '${band.nowCoveredBy}'`);
+        } else if (band.stillCovered) {
+          warnings.push(`The target's ${band.side} edge is still under ${by} after that scroll`);
+        }
+      }
     }
 
     // Hash verification: before the final read, so a TargetClipped answer carries the note as the success answer does.
@@ -250,10 +348,24 @@ async function tryCdp(params: {
   const at = function(r, bounds) {
     const use = bounds && bounds.width > 0 && bounds.height > 0;
     const w = use ? bounds.right : window.innerWidth, h = use ? bounds.bottom : window.innerHeight;
-    const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
-    return cy < 0 ? 'above' : cy > h ? 'below' : cx < 0 ? 'left' : cx > w ? 'right' : 'in-view';
+    // internal #433 — on each axis, in view when at least half of what could be shown is shown: half the box, or half
+    // the window for a box larger than it. For a box smaller than the window that is its centre being inside, as before,
+    // so a button with 1px on screen is not in view (a click at its centre would miss, /code-review). A target taller
+    // than the window, scrolled to its start, fills the screen with its centre below it: win2 measured the centre rule
+    // answering 'below' there. A box of no area is in view when it lies on the window, edges included. Otherwise the
+    // side it is left on, the vertical one first, as before.
+    const over = function(a, b, hi) {
+      if (a === b) return a >= 0 && a <= hi;
+      return Math.min(b, hi) - Math.max(a, 0) >= Math.min(b - a, hi) / 2;
+    };
+    if (!over(r.top, r.bottom, h)) return r.top + r.bottom < h ? 'above' : 'below';
+    if (!over(r.left, r.right, w)) return r.left + r.right < w ? 'left' : 'right';
+    return 'in-view';
   };
-  const ratio = function(r) { return Math.max(0, Math.min(1, (window.scrollY + r.top) / (document.documentElement.scrollHeight || 1))); };
+  // The target's place in the page's content: the document's, or body's / an app shell's when they scroll it (#437).
+  // Read with the rect it goes with: the page can scroll, or the target be replaced, before the observer answers.
+  ${PAGE_FRAME_JS}
+  const ratio = function(r, n) { const f = __pageFrame(n || el); return Math.max(0, Math.min(1, (r.top - f.top) / f.height)); };
   const r = el.getBoundingClientRect();
   const out = { viewportPosition: at(r), pageRatio: ratio(r), clipped: false, clipCheck: 'asked' };
   // Inside the window is not yet on screen: an ancestor (overflow:clip, clip-path, contain:paint, or a box the scroll
@@ -285,7 +397,7 @@ async function tryCdp(params: {
           const fu = unmeasured(fresh);
           const fr = fresh.getBoundingClientRect();
           clearTimeout(timer);
-          res(fu ? none(fu) : { viewportPosition: at(fr, e.rootBounds), pageRatio: ratio(fr), clipped: false, clipCheck: 'replaced' });
+          res(fu ? none(fu) : { viewportPosition: at(fr, e.rootBounds), pageRatio: ratio(fr, fresh), clipped: false, clipCheck: 'replaced' });
           return;
         }
       }
@@ -293,8 +405,8 @@ async function tryCdp(params: {
       const now = u ? null : at(e.boundingClientRect, e.rootBounds);
       const answer = u ? none(u)
         : now !== 'in-view'
-          ? { viewportPosition: now, pageRatio: ratio(e.boundingClientRect), clipped: false, clipCheck: 'moved' }
-          : { viewportPosition: now, pageRatio: ratio(e.boundingClientRect), clipped: !(e.intersectionRatio > 0), clipCheck: 'asked' };
+          ? { viewportPosition: now, pageRatio: ratio(el.getBoundingClientRect()), clipped: false, clipCheck: 'moved' }
+          : { viewportPosition: now, pageRatio: ratio(el.getBoundingClientRect()), clipped: !(e.intersectionRatio > 0), clipCheck: 'asked' };
       clearTimeout(timer); res(answer);
     });
     timer = setTimeout(function() { o.disconnect(); out.clipCheck = 'no-answer'; res(out); }, 500);
@@ -334,26 +446,58 @@ async function tryCdp(params: {
       scrollTop: a.scrollTop,
       scrollHeight: a.scrollHeight,
     }));
-    if (finalState?.clipped) {
+    // internal #433 — measured, not assumed. When it cannot be told (a read failed, or the page re-rendered the target
+    // into other boxes) the answer says so and keeps true, the value it always gave.
+    const moved = holdersMoved(offsetsBefore, await readHolderOffsets(target, tab, port));
+    if (moved === undefined) warnings.push("Whether anything scrolled was not read: scrolled:true is assumed");
+    const scrolled = moved ?? true;
+
+    // internal #433 — the scrolls left the target outside the window: nothing that can scroll holds it there (an
+    // overflow:clip box, position:fixed or a transform placing it outside, a page too short), or the page moved it after.
+    // It answered ok:true scrolled:true with 'below' and the like, which read as though the scroll had helped.
+    // The document's root is in view by definition (the R3 fix above never scrolls it), though body's box can end above
+    // the window on a page scrolled past it (/code-review). On the virtual-list road only the list is scrolled, not the
+    // window, so the answer says so rather than that nothing could bring the row in (/code-review).
+    const vp = finalState?.viewportPosition;
+    const isRoot = target === "body" || target === "html";
+    const viaVirtualList = virtualAncestors.length > 0 && virtualIndex !== undefined && virtualTotal !== undefined;
+    if (!isRoot && (vp === "above" || vp === "below" || vp === "left" || vp === "right")) {
       return failCode(
-        "TargetClipped",
-        occludedBy
-          // The tool's own sticky-header shift ran first, and can be what moved the target out of its box.
-          ? "The target is inside the window, but an ancestor cuts it off, so none of it is on screen. This tool shifted the target's parent for a sticky header first (see warnings), which may be what cut it off."
-          : "The target is inside the window, but an ancestor cuts it off, so none of it is on screen.",
+        "TargetOutOfView",
+        viaVirtualList
+          ? `The row is outside the window (${vp}): only the virtual list was scrolled, not the window around it.`
+          : moved === false
+            ? `The target is outside the window (${vp}), and nothing on the page scrolled to bring it in.`
+            : `The target is still outside the window (${vp}) after the scroll.`,
         {
-          suggest: getSuggestsForCode("TargetClipped"),
-          // The scrolls already ran: say so, with what the success answer carries (ancestors as walked before the scroll).
+          suggest: getSuggestsForCode("TargetOutOfView"),
           context: {
-            target, path: "cdp", scrolled: true, viewportPosition: finalState.viewportPosition,
-            pageRatio: finalState.pageRatio, ancestors: ancestorsOut,
+            target, path: "cdp", scrolled, viewportPosition: vp,
+            pageRatio: finalState?.pageRatio ?? null, ancestors: ancestorsOut,
             ...(occludedBy && { occludedBy }), ...(warnings.length > 0 && { warnings }),
           },
         },
       );
     }
 
-    const scrolled = true;
+    if (finalState?.clipped) {
+      return failCode(
+        "TargetClipped",
+        (occludedBy?.movedPx ?? 0) > 0
+          // The tool's own band-clearing scroll ran first, and can be what moved the target out of its box.
+          ? "The target is inside the window, but an ancestor cuts it off, so none of it is on screen. This tool scrolled to clear a fixed or sticky band first (see occludedBy), which may be what cut it off."
+          : "The target is inside the window, but an ancestor cuts it off, so none of it is on screen.",
+        {
+          suggest: getSuggestsForCode("TargetClipped"),
+          // The scrolls already ran: say so, with what the success answer carries (ancestors as walked before the scroll).
+          context: {
+            target, path: "cdp", scrolled, viewportPosition: finalState.viewportPosition,
+            pageRatio: finalState.pageRatio, ancestors: ancestorsOut,
+            ...(occludedBy && { occludedBy }), ...(warnings.length > 0 && { warnings }),
+          },
+        },
+      );
+    }
 
     return ok({
       ok: true,
@@ -362,7 +506,8 @@ async function tryCdp(params: {
       pageRatio: finalState?.pageRatio ?? null,
       scrolled,
       ancestors: ancestorsOut,
-      viewportPosition: finalState?.viewportPosition ?? null,
+      // The root is in view by definition: body's own box can sit above the window on a page scrolled past it (win2).
+      viewportPosition: isRoot && finalState !== null ? "in-view" : finalState?.viewportPosition ?? null,
       ...(occludedBy && { occludedBy }),
       ...(warnings.length > 0 && { warnings }),
     });
