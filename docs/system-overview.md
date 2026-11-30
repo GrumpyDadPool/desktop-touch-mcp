@@ -129,6 +129,27 @@ Result<Vec<UiElement>> → napi Promise → JavaScript
 
 ---
 
+## Structured replies (`structuredContent`)
+
+A reply that is one JSON text block also carries that object as `structuredContent` (public #1068), made from the final text, so a script can read the data without parsing text meant for the model.
+
+Other replies get no `structuredContent`. Claude Code (measured on 2.1.332) passes a reply's `structuredContent` to the model instead of its content, so an image, prose, or a second block would not reach the model. Image replies from `screenshot` (window, display, full screen and `mode='background'`) carry the capture's geometry as one JSON text block in the content instead; `detail='som'`, `diffMode` frames and `scroll(action='capture')` do not include it yet:
+
+```json
+{ "capture": { "width": 862, "height": 752, "mimeType": "image/webp", "captureId": "…", "uri": "screenshot://by-ref/…",
+  "dotByDot": true, "origin": { "x": 100, "y": 80 }, "scale": 1,
+  "window": { "hwnd": "4242", "title": "Ruffle - game.swf", "rect": { "x": 100, "y": 80, "width": 862, "height": 752 } },
+  "frameRect": { "x": 100, "y": 80, "width": 862, "height": 752 }, "captureSource": "printwindow" } }
+```
+
+- `origin` is the coordinates the text gives, and `null` where it gives none. A full-screen dot-by-dot capture (the text says "no origin offset") is the primary monitor, at `(0, 0)`; a capture that is not dot-by-dot has `null`.
+- `frameRect` is the rect the image starts at: the window's rect, or its visible frame for a composition-surface (WGC) capture, which excludes the invisible resize border; `origin` = `frameRect` + the crop. Compare `origin` with `frameRect`, not with `window.rect`.
+- `scale` is `1` for a 1:1 dot-by-dot capture, less than 1 when `dotByDotMaxDimension` downscaled it (screen = origin + image / scale; unrounded in the JSON, rounded to 4 decimal places in the text), and `null` for a capture that is not dot-by-dot.
+- `captureId` can be passed to `mouse_click` / `mouse_drag` instead of `origin` and `scale` (see Mouse).
+- A reply that carries `structuredContent` sends its JSON twice, as text and as `structuredContent`. On Claude Code (as measured) the model sees one of the two; a client that forwards both to its model spends tokens on both.
+
+---
+
 ## Action response shape (the `post` block)
 
 Every action tool (`mouse_click`, `keyboard(action='press')`, `click_element`, …) returns a `post` block on success.
@@ -303,6 +324,8 @@ screenshot(diffMode=true)                → only the windows that changed (~160
 screenshot(dotByDot=true, windowTitle=X) → 1:1 WebP, no coord conversion
 ```
 
+A minimized target window is refused with `WindowMinimized` on the image, background, `text`, `ocr` and `som` roads (a terminal's `text` is still read through TextPattern): a capture of it would be only its caption buttons, and its UI Automation tree is the caption buttons or the controls as they were before it was minimized (public #1067). Restore it with `focus_window` (or `window_dock`) first. `desktop_discover` is not refused: it still reads UI Automation for apps that keep their tree while minimized, such as Chrome.
+
 #### `screenshot(mode='background')`
 A capture of the window itself rather than of the screen, retained for back-compat and explicit selection. The default `mode='normal'` window-targeted route already uses PrintWindow; when PrintWindow returns no data or an all-black frame it tries the window's composition surface (WGC, for a window visible on the current desktop — not minimised or cloaked) and falls back to a BitBlt of the screen region last, so most callers no longer need this flag. Use it to capture the window itself — its composition surface, or PrintWindow when that is not available or comes back blank — without the BitBlt layer, when the target window is legitimately all-black (terminal / dark editor / video frame).
 - With `fullContent` (the default), a window visible on the current desktop (not minimised or cloaked) is captured from its composition surface (WGC) when it can be, and PrintWindow is the fallback; `fullContent=false` uses PrintWindow only.
@@ -407,8 +430,20 @@ mouse_click(x, y, homing=false)             # correction off
 
 The cache is refreshed automatically by `screenshot` / `desktop_discover` / `focus_window` / `workspace_snapshot`. A 60-second TTL keeps HWND reuse from steering the wrong window.
 
+**Clicking in a capture (`captureId`, public #1070):** pass a screenshot's `captureId` (or its `screenshot://by-ref/` uri) and pixels of that image. The server places them from the origin and scale saved with the capture, in the window it was taken of, which is brought forward by handle (not by title). If that window has moved or resized since, the point is carried with its corner and the reply says so:
+
+```json
+{ "ok": true, "action": "click", "at": { "x": 220, "y": 340 },
+  "capture": { "captureId": "…", "image": { "x": 40, "y": 60 }, "windowMoved": { "dx": 30, "dy": -10 }, "corrected": true } }
+```
+
+- `windowMoved: {dx, dy}` is added when the window's corner moved, and `windowResized: {from, to}` when its size changed (the contents may have reflowed, so check the result). With either, `corrected` says whether the offset was applied: `false` with `homing:false`. `windowRectUnread: true` means the window's rectangle could not be read, so nothing was corrected.
+- `atPoint` says whether the window's pixels around the point still look like the capture's, compared just before the click: `{changed, similarity}` (similarity 0–1). `changed: true` means the contents there were scrolled or replaced since the capture, so what was clicked may not be what the capture showed; the click is made either way and `hints.warnings` asks for a new screenshot. `{unread: …}` when the comparison could not be made. It compares the window's own pixels (PrintWindow or WGC), so a window covering the point is not seen; and a selected row that turns from grey to blue when homing activates the window can read as changed. Not read with `verifyDelivery:false`, for a display capture, or by `mouse_drag`.
+- Refused before anything is clicked: `CaptureWindowGone` (the window was closed, or its handle now names a window of another process or a restarted one), `CaptureWindowMinimized` (still minimized when the click would be made: `homing:false`, or restoring was refused), `CaptureNotFound` (pruned or mistyped), `CaptureHasNoOrigin` (the capture's reply gave no origin: take it with `dotByDot:true`), and `InvalidArgs` for a pixel outside the image, `captureId` with `origin` or `scale`, or, for a window capture, an `hwnd` that is not the capture's window. A `windowTitle` that names another window, and `elementName` / `elementId`, are not used and are reported in `hints.warnings`; `narrate:'rich'` withholds its diff (`capture_target_unknown`).
+- A display or full-screen capture has no window: its pixels are placed from its origin alone.
+
 #### `mouse_drag`
-Drag (startX,startY) → (endX,endY). When homing is active, the end-point gets the same delta as the start. Both endpoints are guarded; cross-window / desktop drags are blocked unless `allowCrossWindowDrag:true`.
+Drag (startX,startY) → (endX,endY). When homing is active, the end-point gets the same delta as the start. With `captureId`, both ends are pixels of that capture (reply `capture.from` / `capture.to`). Both endpoints are guarded; cross-window / desktop drags are blocked unless `allowCrossWindowDrag:true`.
 
 #### `scroll`
 The unified scroll dispatcher. `scroll(action='raw')` takes `direction` (`up` / `down` / `left` / `right`) and `amount` (step count, internally multiplied by 3 because nut-js's single step is tiny). The richer `action='to_element'` / `'smart'` / `'capture'` modes are documented under **Macro / scroll** and **SmartScroll** below.
@@ -431,7 +466,10 @@ Key combos.
 keyboard(action='press')(keys="ctrl+c")
 keyboard(action='press')(keys="alt+f4")
 keyboard(action='press')(keys="ctrl+shift+s")
+keyboard(action='press')(keys="space", holdMs=400)   # a long press, e.g. a charged jump
 ```
+
+In the foreground the keys stay down at least 80 ms by default (about 80–110 ms in practice: the wait rounds up to the 15.6 ms timer tick), about a person's keypress (people hold a key 80–150 ms, Dhakal et al., CHI 2018), before they are released. A game that reads key state once per frame needs a hold of about one frame: measured over 20 runs, 80 ms was seen every time at 12 fps (a frame is 83.3 ms), 40 ms at 24 fps. `holdMs` (0–1000) sets it per call; it applies to the foreground road only; when `holdMs` is passed and the background road is taken, `hints.warnings` says the hold was not applied. A hold made this way does not auto-repeat.
 
 #### `keyboard(action='sequence')`
 Runs ordered key steps inside a single keyboard lock — use it for Alt+letter / letter-mnemonic chains (e.g. classic menu navigation) where an intermediate tool call between presses would close the menu. The steps execute atomically so the menu state survives across the chord.
@@ -557,7 +595,11 @@ wait_until(condition="value_matches",           target={windowTitle:"Notepad", e
 wait_until(condition="page_ready",              target={windowTitle:"Chrome"})
 wait_until(condition="terminal_output_contains", target={windowTitle:"PowerShell", pattern:"Done"})
 wait_until(condition="element_matches",         target={windowTitle:"Notepad", selector:"#status", pattern:"ready"})
+wait_until(condition="file_contains",           target={path:"C:\\Users\\me\\AppData\\Local\\app\\log\\app.log", pattern:"avm_trace"})
+wait_until(condition="process_exited",          target={windowTitle:"Ruffle"})
 ```
+
+`file_contains` answers the first line written after `target.fromOffset` (default: the file's end when the wait starts) that matches, cut to 500 characters, with the byte offset after it; it reads and never writes. `process_exited` (`target.pid`, or `target.windowTitle` for the process owning that window) answers when the process is gone; there is no exit code, since this server did not start it.
 
 | Parameter | Meaning |
 |---|---|

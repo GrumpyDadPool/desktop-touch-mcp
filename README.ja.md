@@ -229,7 +229,7 @@ Apple Silicon の Mac（macOS 14 以降）では、同じ `npx` で macOS 用の
 | ツール | 概要 |
 |---|---|
 | `terminal` | コマンド実行の統合：`run`（送信＋完了待ち＋読み取り）・`read`（OCR/UIA）・`send`。`run` の完了判定は `quiet`・`pattern`・`exit`（コマンドの**終了**を待ち exit code を返す → [ターミナルの完了判定](docs/guide.ja.md#ターミナルの完了判定-until)）。 |
-| `wait_until` | ウィンドウ・フォーカス・テキスト・URL の状態変化をサーバー側で効率よく待つ。 |
+| `wait_until` | ウィンドウ・フォーカス・テキスト・URL・ログファイルへの行の追記・プロセスの終了をサーバー側で効率よく待つ。 |
 | `window_dock` / `focus_window` | ウィンドウ管理：`pin`（最前面固定）・`unpin`・`dock`（画面隅へ寄せる）・`focus`。 |
 | `workspace_launch` | アプリを起動し、新しいウィンドウ（HWND）を自動で見つける（ローカライズされたタイトルにも対応）。 |
 | `run_macro` | 最大 50 の操作を 1 往復にまとめて実行する。 |
@@ -260,7 +260,7 @@ desktop_state          → 期待通りに状態が変わったか確認
 browser_click(selector)               → Chrome / Edge (CDP、再描画に強い)
 desktop_act(lease, action='click')    → ネイティブ / ダイアログ / ビジュアル (entity ベース)
 click_element(name | automationId)    → desktop_act が ok:false の時の UIA フォールバック（リスト・ツリー・グリッドの項目には使わない）
-mouse_click(x, y, origin?, scale?)    → 最終手段。dotByDot screenshot の origin+scale を使うこと
+mouse_click(x, y, captureId? | origin?+scale?) → 最終手段。dotByDot screenshot の captureId か origin+scale を使うこと
 ```
 
 拒否ごとの戻り方と lease の期限: [ガイド → リカバリと lease](docs/guide.ja.md#リカバリと-lease)。

@@ -5,19 +5,20 @@ import type { CaptureSource, CaptureFallbackReason } from "../engine/image.js";
 import { captureAndDiff, captureAllLayers, hasBuffer } from "../engine/layer-buffer.js";
 import type { WindowInfo } from "../engine/layer-buffer.js";
 import { getWindows } from "../engine/nutjs.js";
-import { enumMonitors, getVirtualScreen, getWindowTitleW, getWindowRectByHwnd, enumWindowsInZOrder } from "../engine/win32.js";
+import { enumMonitors, getVirtualScreen, getWindowTitleW, getWindowRectByHwnd, enumWindowsInZOrder, getWindowRenderState } from "../engine/win32.js";
 import { getUiElements, extractActionableElements, WINUI3_CLASS_RE, detectUiaBlind } from "../engine/uia-bridge.js";
 import type { UiElementsResult } from "../engine/uia-bridge.js";
-import { recognizeWindow, recognizeWindowByHwnd, ocrWordsToLines, ocrWordsToActionable, runOcr, mergeNearbyWords, runSomPipeline, snapToDictionary, detectOcrLanguage, ocrLanguageWarning } from "../engine/ocr-bridge.js";
+import { recognizeWindow, recognizeWindowByHwnd, ocrWordsToLines, ocrWordsToActionable, runOcr, mergeNearbyWords, undoTextAngle, runSomPipeline, snapToDictionary, detectOcrLanguage, ocrLanguageWarning } from "../engine/ocr-bridge.js";
 import type { OcrDictionaryEntry, OcrWord } from "../engine/ocr-bridge.js";
 import { WindowExcludedError } from "../engine/tool-exclusion.js";
 import { refuseIfFrozen, WindowFrozenError } from "../engine/window-frozen.js";
+import { refuseIfMinimized, WindowMinimizedError } from "../engine/window-minimized.js";
 import { updateWindowCache, saveSnapshot } from "../engine/window-cache.js";
 import { CHROMIUM_TITLE_RE } from "./workspace.js";
 import { computeViewportPosition } from "../utils/viewport-position.js";
 import { ok, buildDesc } from "./_types.js";
 import type { ToolResult } from "./_types.js";
-import { buildImageResponse, buildImageBlocks, pngDimensions } from "./screenshot-response.js";
+import { buildImageResponse, buildImageBlocks, pngDimensions, captureBlockText, captureGeometry } from "./screenshot-response.js";
 import { failWith, failArgs } from "./_errors.js";
 import { coercedBooleanWithDefault } from "./_coerce.js";
 import {
@@ -38,6 +39,7 @@ import { stripAnsi, tailLines } from "../engine/ansi.js";
 import { getWindowClassName } from "../engine/win32.js";
 import { isTerminalWindow, isOcrOnlyTerminalWindow } from "../utils/terminal-process.js";
 import { resolveWindowTarget, findPlainTopLevelWindowsByTitle } from "./_resolve-window.js";
+import { windowIdentityFor } from "./_capture-space.js";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Schemas (plain objects — used by server.tool() and the macro registry)
@@ -348,13 +350,13 @@ function formatOriginText(
     return (
       `Screenshot (dot-by-dot, scaled): ${imgWidth}x${imgHeight}px | ` +
       `origin: (${originX}, ${originY}) | scale: ${s}\n` +
-      `  To click image pixel (ix, iy): mouse_click(x=ix, y=iy, origin={x:${originX}, y:${originY}}, scale=${s}) — server converts.\n` +
+      `  To click image pixel (ix, iy): mouse_click(x=ix, y=iy, origin={x:${originX}, y:${originY}}, scale=${s}) — server converts. When the capture block has a captureId, mouse_click can take it instead of origin and scale.\n` +
       `  Manual math: screen_x = ${originX} + image_x / ${s}, screen_y = ${originY} + image_y / ${s}`
     );
   }
   return (
     `Screenshot (dot-by-dot): ${imgWidth}x${imgHeight}px | origin: (${originX}, ${originY})\n` +
-    `  To click image pixel (ix, iy): mouse_click(x=ix, y=iy, origin={x:${originX}, y:${originY}}) — server converts.\n` +
+    `  To click image pixel (ix, iy): mouse_click(x=ix, y=iy, origin={x:${originX}, y:${originY}}) — server converts. When the capture block has a captureId, mouse_click can take it instead of origin and scale.\n` +
     `  Manual math: screen_x = ${originX} + image_x, screen_y = ${originY} + image_y`
   );
 }
@@ -362,6 +364,16 @@ function formatOriginText(
 // ─────────────────────────────────────────────────────────────────────────────
 // Handlers
 // ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Public #1067 (/code-review): of the windows a title matches, one that is not minimized; a minimized one only when
+ * every match is, so a shown window is not refused for a minimized twin listed before it.
+ */
+function pickByTitle<T extends { title: string; isMinimized?: boolean }>(wins: T[], title: string): T | undefined {
+  const q = title.toLowerCase();
+  const hits = wins.filter((w) => w.title.toLowerCase().includes(q));
+  return hits.find((w) => !w.isMinimized) ?? hits[0];
+}
 
 export const screenshotHandler = async (args: {
   windowTitle?: string;
@@ -498,7 +510,17 @@ export const screenshotHandler = async (args: {
       // let runSomPipeline do its own title-based window search (avoiding a
       // redundant enumWindowsInZOrder call).
       const resolvedTitle = resolvedWin?.title ?? effectiveTitle ?? "";
-      const targetHwnd = resolvedWin?.hwnd ?? null;
+      // Public #1067 (/code-review): a minimized window's SoM is marks on its caption buttons. By title the search is
+      // still runSomPipeline's, unless a minimized window is among the matches: then the shown match is passed on (so
+      // the minimized twin is not taken), and a title whose every match is minimized is refused.
+      let targetHwnd = resolvedWin?.hwnd ?? null;
+      if (targetHwnd === null && effectiveTitle) {
+        const q = effectiveTitle.toLowerCase();
+        const hits = enumWindowsInZOrder().filter((w) => w.title.toLowerCase().includes(q));
+        if (hits.some((w) => w.isMinimized)) targetHwnd = pickByTitle(hits, effectiveTitle)?.hwnd ?? null;
+      }
+      refuseIfFrozen(targetHwnd, "screenshot");
+      refuseIfMinimized(targetHwnd, "screenshot");
 
       const somResult = await runSomPipeline(resolvedTitle, targetHwnd, ocrLanguage, 2, preprocessPolicy, preprocessAdaptive);
       const somLangWarning = ocrLanguageWarning(ocrLanguage); // internal #357 (gate 2 on #961)
@@ -658,22 +680,19 @@ export const screenshotHandler = async (args: {
         // named a title, and keeps the title's restart question (ADR-036, codex on #960). One rule, every road.
         const byHandleKey = hwndParam !== undefined || !effectiveTitle;
 
-        // Save screenshot-time snapshot for homing — survives external cache
-        // mutations from focus_window / window_dock between screenshot and click.
-        saveSnapshotIfTitleFindsIt(
-          wins,
-          effectiveTitle,
-          handlePinned ? byHandle : wins.find((w) => w.title.toLowerCase().includes(effectiveTitle!.toLowerCase())),
-        );
-
         // Resolve the full window title from the partial match, then test the
         // Chromium regex against the resolved title — not the user-supplied
         // substring (which typically won't contain the "- Google Chrome" suffix).
         const resolvedWin2 = handlePinned
           ? byHandle
           : resolvedWin
-            ? wins.find((w) => w.title === resolvedWin.title) ?? wins.find((w) => w.title.toLowerCase().includes(effectiveTitle!.toLowerCase()))
-            : wins.find((w) => w.title.toLowerCase().includes(effectiveTitle!.toLowerCase()));
+            ? wins.find((w) => w.title === resolvedWin.title) ?? pickByTitle(wins, effectiveTitle!)
+            : pickByTitle(wins, effectiveTitle!);
+        // Save screenshot-time snapshot for homing — survives external cache
+        // mutations from focus_window / window_dock between screenshot and click.
+        // The window read is passed, so a shown window taken over a minimized twin (which the title finds first, and
+        // homing too) saves no snapshot rather than the twin's zeroed region (codex on #1072).
+        saveSnapshotIfTitleFindsIt(wins, effectiveTitle, handlePinned ? byHandle : resolvedWin2);
         // || not ??: a handle placed by its rect carries title "", and the caller's own title then stands (agy on #963).
         const resolvedTitle = resolvedWin2?.title || effectiveTitle || "";
         const targetHwnd = handlePinned ? handleWin!.hwnd : (resolvedWin2?.hwnd ?? null);
@@ -687,6 +706,10 @@ export const screenshotHandler = async (args: {
         // Decided by the window's class, not by the process that owns it (internal #229).
         // getWindowClassName answers "" for a window it cannot read.
         const isTerminal = handlePinned ? handleIsTerminal : targetHwnd !== null && isTerminalWindow(getWindowClassName(targetHwnd));
+        // Public #1067: a minimized window's tree is its caption buttons, or the controls as they were (a warm cache).
+        // A terminal's text is read through TextPattern, not from where the window is, so it keeps its road (not
+        // measured minimized; /code-review: refusing it would drop a read that may work).
+        if (!isTerminal) refuseIfMinimized(targetHwnd, "screenshot");
         if (isTerminal) {
           const obs = observeTarget(byHandleKey ? handleObservationKey(targetHwnd!) : effectiveTitle!, targetHwnd!, resolvedTitle);
           const identityHints = toTargetHints(obs.identity);
@@ -737,7 +760,7 @@ export const screenshotHandler = async (args: {
             const ocrLangWarning = ocrLanguageWarning(ocrLanguage); // internal #357
             if (ocrLangWarning !== null) screenshotWarnings.push(ocrLangWarning);
           } catch (e) {
-            if (e instanceof WindowExcludedError || e instanceof WindowFrozenError) throw e;
+            if (e instanceof WindowExcludedError || e instanceof WindowFrozenError || e instanceof WindowMinimizedError) throw e;
             screenshotWarnings.push(`ocr_failed: this terminal exposes no text to UI Automation and OCR could not read it (${e instanceof Error ? e.message : String(e)}); its controls are listed instead`);
           }
           if (words !== null && words.length === 0) {
@@ -997,6 +1020,8 @@ export const screenshotHandler = async (args: {
       // an explicit hwnd.
       let targetHwnd: bigint | null = resolvedWin?.hwnd ?? null;
       let windowRegion: { x: number; y: number; width: number; height: number } | undefined;
+      // Public #1068 (/code-review): the captured window's own title, not the text searched for.
+      let capturedTitle: string | null = null;
       if (targetHwnd !== null && resolvedWin) {
         // The handle's window, untitled included. One that cannot be placed is not swapped for a window
         // found by title (gate 2 on #963): the answer is that the named window was not found.
@@ -1005,14 +1030,15 @@ export const screenshotHandler = async (args: {
           return failWith(`WindowNotFound: no visible window with hwnd "${String(targetHwnd)}"`, "screenshot");
         }
         windowRegion = { ...named.region };
+        capturedTitle = named.title;
       }
       if (!windowRegion && effectiveTitle) {
         const wins = enumWindowsInZOrder();
-        const q = effectiveTitle.toLowerCase();
-        const match = wins.find((w) => w.title.toLowerCase().includes(q));
+        const match = pickByTitle(wins, effectiveTitle);
         if (match) {
           targetHwnd = match.hwnd;
           windowRegion = { x: match.region.x, y: match.region.y, width: match.region.width, height: match.region.height };
+          capturedTitle = match.title;
         }
       }
       if (!windowRegion || targetHwnd === null) {
@@ -1020,6 +1046,8 @@ export const screenshotHandler = async (args: {
           ? failWith(`Window not found: "${effectiveTitle}"`, "screenshot", { windowTitle: effectiveTitle })
           : failWith(`WindowNotFound: no visible window with hwnd "${String(resolvedWin?.hwnd)}"`, "screenshot");
       }
+      // Public #1067: PrintWindow on a minimized window answers its caption buttons as a capture (160x28 on win2).
+      refuseIfMinimized(targetHwnd, "screenshot");
 
       // Populate caches for homing. This is the primary coordinate-copy path
       // (dotByDot=true / detail='image' single-window capture), so it must seed
@@ -1128,6 +1156,8 @@ export const screenshotHandler = async (args: {
       const rescueFrame = result.source === "wgc"
         ? capturedFrameRect(targetHwnd, result.source, windowRegion, cropForCapture ? undefined : { width: result.width, height: result.height })
         : null;
+      // Public #1068: the origin the text gives, as data (null where it gives none), and the scale unrounded.
+      let structuredOrigin: { x: number; y: number } | null = null;
       if (dotByDot && result.source === "wgc" && !rescueFrame) {
         dimensionText =
           `Screenshot (dot-by-dot): ${result.width}x${result.height}px | no screen origin: this frame came from the ` +
@@ -1136,6 +1166,7 @@ export const screenshotHandler = async (args: {
         const ox = rescueFrame ? rescueFrame.x + (cropForCapture?.x ?? 0) : originX;
         const oy = rescueFrame ? rescueFrame.y + (cropForCapture?.y ?? 0) : originY;
         dimensionText = formatOriginText(ox, oy, result.width, result.height, result.scale);
+        structuredOrigin = { x: ox, y: oy };
       } else {
         const scaleNote = (region && (region.width !== captureRegion.width || region.height !== captureRegion.height))
           ? ` [region clamped to window bounds]`
@@ -1154,6 +1185,19 @@ export const screenshotHandler = async (args: {
         wantInline: confirmImage || dotByDot,
         textBlocks: [dimensionText, JSON.stringify({ hints: captureHints })],
         meta: { tag: effectiveTitle },
+        identify: windowIdentityFor,
+        ...(result.sourceSize && { cropSize: result.sourceSize }),
+        ...(result.grayscale && { grayscale: true }),
+        structured: {
+          dotByDot,
+          origin: structuredOrigin,
+          scale: dotByDot ? (result.scale ?? 1) : null,
+          window: { hwnd: String(targetHwnd), title: capturedTitle, rect: windowRegion },
+          // The rect the image starts at: a WGC frame is the window's visible frame, not its rect (win2 on #1076:
+          // origin minus window.rect was not the crop). null when that frame could not be read.
+          frameRect: result.source === "wgc" ? rescueFrame : windowRegion,
+          captureSource: result.source,
+        },
       });
     } else if (displayId !== undefined) {
       const monitors = enumMonitors();
@@ -1178,10 +1222,20 @@ export const screenshotHandler = async (args: {
         wantInline: confirmImage || dotByDot,
         textBlocks: [dimensionText],
         meta: { tag: `display-${displayId}` },
+        identify: windowIdentityFor,
+        structured: {
+          dotByDot,
+          origin: dotByDot ? { x: mon.bounds.x, y: mon.bounds.y } : null,
+          scale: dotByDot ? (result.scale ?? 1) : null,
+          displayId,
+        },
       });
     } else {
       const result = await captureScreen(region, captureOpts);
       let dimensionText: string;
+      // Public #1068: as data, the origin the text gives (a region's corner), and the scale unrounded. A full-screen
+      // dot-by-dot capture is the primary monitor, whose corner is (0, 0) ("no origin offset", as the text says).
+      const structuredOrigin = dotByDot ? (region ? { x: region.x, y: region.y } : { x: 0, y: 0 }) : null;
       if (dotByDot && region) {
         dimensionText = formatOriginText(region.x, region.y, result.width, result.height, result.scale);
       } else if (dotByDot) {
@@ -1200,6 +1254,12 @@ export const screenshotHandler = async (args: {
         wantInline: confirmImage || dotByDot,
         textBlocks: [dimensionText],
         meta: { tag: "fullscreen" },
+        identify: windowIdentityFor,
+        structured: {
+          dotByDot,
+          origin: structuredOrigin,
+          scale: dotByDot ? (result.scale ?? 1) : null,
+        },
       });
     }
   } catch (err) {
@@ -1248,11 +1308,17 @@ export const screenshotBgHandler = async ({
       foundTitle = resolvedWin.title;
       windowScreenRegion = getWindowRectByHwnd(hwnd);
     } else {
+      // Public #1067 (/code-review): a minimized match is kept only for when no shown one comes after it.
+      let minimizedMatch: { h: bigint; title: string } | null = null;
       for (const win of await getWindows()) {
         const raw = (win as unknown as { windowHandle: unknown }).windowHandle;
         const h = typeof raw === "number" || typeof raw === "bigint" ? BigInt(raw) : null;
         const title = h ? getWindowTitleW(h) : await win.title;
         if (title.toLowerCase().includes(effectiveTitle.toLowerCase())) {
+          if (h && getWindowRenderState(h)?.minimized === true) {
+            minimizedMatch ??= { h, title };
+            continue;
+          }
           hwnd = h;
           foundTitle = title;
           // GetWindowRect, as the resolved path uses: nut-js's region is clamped to the primary
@@ -1266,6 +1332,11 @@ export const screenshotBgHandler = async ({
           }
           break;
         }
+      }
+      if (hwnd === null && minimizedMatch) {
+        hwnd = minimizedMatch.h;
+        foundTitle = minimizedMatch.title;
+        windowScreenRegion = getWindowRectByHwnd(hwnd);
       }
     }
 
@@ -1311,6 +1382,8 @@ export const screenshotBgHandler = async ({
     // PW_RENDERFULLCONTENT=2 for GPU windows; legacy flag=0 when fullContent=false
     const pwFlags = fullContent ? 2 : 0;
 
+    // Public #1067: the background roads answer a minimized window's caption buttons too (with fullContent as well).
+    refuseIfMinimized(hwnd, "screenshot");
     const result = await captureWindowBackground(hwnd, captureOpts, pwFlags);
 
     let dimensionText: string;
@@ -1328,6 +1401,7 @@ export const screenshotBgHandler = async ({
         )
       : windowScreenRegion;
     let originPrinted = false;
+    let structuredOrigin: { x: number; y: number } | null = null;
     if (dotByDot && frame) {
       originPrinted = true;
       // Compute screen-space origin: the frame's corner + region offset (both in physical pixels).
@@ -1337,6 +1411,7 @@ export const screenshotBgHandler = async ({
       const originX = frame.x + regionOffsetX;
       const originY = frame.y + regionOffsetY;
       dimensionText = formatOriginText(originX, originY, result.width, result.height, result.scale);
+      structuredOrigin = { x: originX, y: originY };
       if (region) {
         dimensionText += ` [sub-crop applied: (${region.x},${region.y}) ${region.width}x${region.height} image-local]`;
       }
@@ -1361,13 +1436,24 @@ export const screenshotBgHandler = async ({
     // ADR-026 §3 / §2.2(c) exception: mode='background' keeps the inline image
     // (passing mode='background' IS the pixel request → wantInline=true) AND
     // additionally persists + attaches a by-ref link so re-viewing later is cheap.
-    const { blocks, warning } = buildImageBlocks({
+    // Public #1068: the capture's geometry, from the values the text was made from. Public #1070: saved with it too.
+    const structuredBg = {
+      dotByDot,
+      origin: structuredOrigin,
+      scale: dotByDot ? (result.scale ?? 1) : null,
+      window: { hwnd: String(hwnd), title: foundTitle || effectiveTitle, rect: windowScreenRegion },
+      // The rect the image starts at (a WGC frame is the visible frame); origin = frameRect + the crop.
+      frameRect: frame ?? null,
+      captureSource: result.source,
+    };
+    const geometryBg = captureGeometry(structuredBg, windowIdentityFor, result.sourceSize, result.grayscale);
+    const { blocks, warning, captureId, uri } = buildImageBlocks({
       base64: result.base64,
       mimeType: result.mimeType,
       width: result.width,
       height: result.height,
       wantInline: true,
-      meta: { tag: foundTitle || effectiveTitle },
+      meta: { tag: foundTitle || effectiveTitle, ...(geometryBg && { geometry: geometryBg }) },
       // The default description says the text carries click coordinates; only the branch that
       // prints an origin does (win2 on 9ca8f5a4, internal #243; gate 2 on 2bee92aa).
       ...(!originPrinted && {
@@ -1398,6 +1484,14 @@ export const screenshotBgHandler = async ({
         ...blocks,
         { type: "text" as const, text: dimensionText },
         ...(allBgWarnings.length > 0 ? [{ type: "text" as const, text: JSON.stringify({ hints: { ...(captureBlocked ? { captureBlocked: true } : {}), warnings: allBgWarnings } }) }] : []),
+        // Public #1068: the capture's geometry as one JSON block, from the values the text was made from.
+        {
+          type: "text" as const,
+          text: captureBlockText({
+            width: result.width, height: result.height, mimeType: result.mimeType, captureId, uri,
+            structured: structuredBg,
+          }),
+        },
       ],
     };
   } catch (err) {
@@ -1426,7 +1520,7 @@ export const screenshotOcrHandler = async ({
     // and is not swapped for a window found by title.
     const win = resolvedWin?.hwnd != null
       ? windowOfHandle(wins, resolvedWin.hwnd)
-      : wins.find((w) => w.title.toLowerCase().includes(effectiveTitle.toLowerCase())) ?? null;
+      : pickByTitle(wins, effectiveTitle) ?? null;
     if (win) {
       updateWindowCache(wins);
       saveSnapshotIfTitleFindsIt(wins, effectiveTitle, win);
@@ -1448,6 +1542,7 @@ export const screenshotOcrHandler = async ({
     // Internal #247: a frozen app's capture is its last frame (gate 2 on #769: this road did not
     // go through the OCR entries that refuse it).
     refuseIfFrozen(win.hwnd, "screenshot");
+    refuseIfMinimized(win.hwnd, "screenshot");
     const captured = await captureWindowBackground(win.hwnd, maxDim);
     // Internal #246: a WGC frame covers the visible frame, not the rect; map through what it covers.
     // When the frame cannot be read or its shape is not the capture's, the rect, as before #246.
@@ -1481,7 +1576,10 @@ export const screenshotOcrHandler = async ({
         height: Math.max(1, Math.round(w.bbox.height * scaleY)),
       },
     }));
-    const merged = mergeNearbyWords(scaledWords);
+    // Merged in the engine's frame, then turned back onto the ink (#1070).
+    const merged = undoTextAngle(mergeNearbyWords(scaledWords), rawWords.deskew, {
+      scaleX, scaleY, offsetX: origin.x, offsetY: origin.y,
+    });
 
     // Apply sub-region filter if requested
     const filtered = subRegionFilter
@@ -1603,7 +1701,7 @@ export function registerScreenshotTools(server: McpServer): void {
         "detail='som' returns OCR-detected elements with IDs plus a Set-of-Marks annotated image delivered by-ref by default (bypasses UIA entirely). " +
         "detail='ocr' returns Windows OCR words with screen-pixel clickAt coords (Phase 4: absorbs former screenshot_ocr — use when UIA is sparse and you want to force OCR unconditionally). " +
         "detail='image' and detail='som' both return a cheap by-ref resource_link by default (no inline base64); pass confirmImage=true to also embed the inline image (the annotated bitmap for som). " +
-        "mode='background' captures the window itself, hidden/minimised/occluded too — from its composition surface (WGC) when it can, else via PrintWindow (Phase 4: absorbs former screenshot_background) — pair with windowTitle/hwnd. " +
+        "mode='background' captures the window itself, hidden or occluded too (not minimized: see below) — from its composition surface (WGC) when it can, else via PrintWindow (Phase 4: absorbs former screenshot_background) — pair with windowTitle/hwnd. " +
         "dotByDot=true returns 1:1 pixel WebP; compute screen coords: screen_x = origin_x + image_x (or screen_x = origin_x + image_x / scale when dotByDotMaxDimension is set — scale printed in response); a WGC frame's origin is the window's visible frame, and when that cannot be read it prints none. " +
         "diffMode=true returns only changed windows after the first call (~160 tok). " +
         "region={x,y,width,height} captures a sub-rectangle (Phase 4: absorbs former scope_element when paired with windowTitle/hwnd — discover element bounds via desktop_discover, then pass region here). " +
@@ -1620,7 +1718,8 @@ export function registerScreenshotTools(server: McpServer): void {
         "Foreground detail='image' returns a by-ref resource_link by default; pass confirmImage=true to also receive inline pixels. " +
         "diffMode requires a prior full-capture baseline (non-diff call or workspace_snapshot) — calling diffMode cold returns a full frame, not a diff. " +
         "mode='background' requires windowTitle or hwnd, and only composes with detail in {'image','meta'} — detail='text'/'som'/'ocr' run only against foreground capture (the dispatcher rejects the conflicting combination). Passing mode='background' is itself the acknowledgement that image pixels are wanted, so confirmImage is NOT required for it (matches the former screenshot_background contract). fullContent=false enables legacy mode (faster but GPU windows may be black). " +
-        "detail='ocr' requires windowTitle or hwnd; first call may take ~1s (WinRT cold-start). Without an OCR pack for the language, another installed one reads and hints.warnings says so.",
+        "detail='ocr' requires windowTitle or hwnd; first call may take ~1s (WinRT cold-start). Without an OCR pack for the language, another installed one reads and hints.warnings says so. " +
+        "A minimized target window is refused with code 'WindowMinimized' on the image, background, text, ocr and som roads (a capture would be only its caption buttons; a terminal's text is still read): restore it first.",
       examples: [
         "screenshot() → meta orientation of all windows",
         "screenshot({detail:'text', windowTitle:'Notepad'}) → clickable elements with coords",

@@ -86,6 +86,10 @@
     "BackgroundTargetHasNoFocus",
     "BadPercentEscape",
     "BadPort",
+    "CaptureHasNoOrigin",
+    "CaptureNotFound",
+    "CaptureWindowGone",
+    "CaptureWindowMinimized",
     "ClipboardWriteTooLargeForFallback",
     "EntityNotFound",
     "EpisodicMemoryNUpperBoundExceeded",
@@ -109,6 +113,7 @@
     "WindowBlockedByDialog",
     "WindowExcluded",
     "WindowFrozen",
+    "WindowMinimized",
     "WindowOnOtherDesktop",
     "WindowsTerminalTargetUnsafe",
     "WorkingMemoryNUpperBoundExceeded"
