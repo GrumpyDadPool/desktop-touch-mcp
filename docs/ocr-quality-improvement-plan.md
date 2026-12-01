@@ -244,6 +244,7 @@ screenshot(ocrFallback=always)
     2. 文字種ペナルティ: 単一文字 ×0.85、ASCII 短語（長さ 2-3）×0.9、U+FFFD 含む ×0.3、CJK 互換/制御 ×0.6
     3. サイズペナルティ: `bbox.height < 10px` → ×0.8
     4. Glyph confusion ペナルティ（新規）: `hasGlyphConfusion(t)` が true なら ×0.7。判定対象: `I↔1`・`O↔0` 混在、全角ハイフン `一` がラテン語彙に混入など（Outlook の実測ケースを直接ターゲット）
+       - 2026-12-01 追記（internal #454）: `I↔1`・`O↔0`・`S↔5` の数え方は削除。win2 の実アプリの読み 293 正・128 崩で、正しい製品名・ID 5 件に対し崩れた読み 1 件にしか当たらなかった。残るのは CJK と ASCII の混在・CJK の括弧・丸数字
     5. `clamp(result, 0, 1)` → 小数第 2 位で round
 - **変更内容**: プレースホルダを「line 被覆率 × 文字種ペナルティ × glyph 混同ペナルティ」の積に置換
 - **テスト**:
@@ -371,6 +372,8 @@ screenshot(ocrFallback=always)
 | R5 | 座標系の不一致 | OCR の座標系（screen-absolute vs window-local）と UIA 辞書 rect を統一してから `snapToDictionary` に渡すこと（commit 2-4 で明示） |
 | R6 | OCR lane の性能コスト | blind ターゲットで UIA + visual + OCR の 3 lane 並列起動になる。`runSomPipeline` は数百ms〜1s 級。必要なら `ocr_lane_budget_ms` を env flag で付ける余地を残す |
 | R7 | Golden fixture の再現性 | 時間経過で Outlook 画面が変わっても OCR テストは画像ピクセルしか見ないため影響なし。fixture 差し替え時は `expected.json` の `known-correct` / `known-broken` も同時更新 |
+
+> **2026-12-01 note:** the golden fixture is no longer an Outlook PWA capture. It is `tests/fixtures/ocr/source.html`, a page this repo writes, captured from a browser opened with a throwaway profile (`page.png`; see `tests/fixtures/ocr/README.md`). The user decided not to capture their own apps or mail; the Outlook mentions above are the plan as it was written.
 
 ---
 

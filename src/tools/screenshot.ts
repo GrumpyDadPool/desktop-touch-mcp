@@ -6,9 +6,9 @@ import { captureAndDiff, captureAllLayers, hasBuffer } from "../engine/layer-buf
 import type { WindowInfo } from "../engine/layer-buffer.js";
 import { getWindows } from "../engine/nutjs.js";
 import { enumMonitors, getVirtualScreen, getWindowTitleW, getWindowRectByHwnd, enumWindowsInZOrder, getWindowRenderState } from "../engine/win32.js";
-import { getUiElements, extractActionableElements, WINUI3_CLASS_RE, detectUiaBlind } from "../engine/uia-bridge.js";
+import { getUiElements, extractActionableElements, WINUI3_CLASS_RE, detectUiaBlind, uiaReadIsSparse } from "../engine/uia-bridge.js";
 import type { UiElementsResult } from "../engine/uia-bridge.js";
-import { recognizeWindow, recognizeWindowByHwnd, ocrWordsToLines, ocrWordsToActionable, runOcr, mergeNearbyWords, undoTextAngle, runSomPipeline, snapToDictionary, detectOcrLanguage, ocrLanguageWarning } from "../engine/ocr-bridge.js";
+import { recognizeWindow, recognizeWindowByHwnd, ocrWordsToLines, ocrWordsToActionable, runOcr, mergeNearbyWords, undoTextAngle, ocrCaptureOptions, runSomPipeline, snapToDictionary, detectOcrLanguage, ocrLanguageWarning } from "../engine/ocr-bridge.js";
 import type { OcrDictionaryEntry, OcrWord } from "../engine/ocr-bridge.js";
 import { WindowExcludedError } from "../engine/tool-exclusion.js";
 import { refuseIfFrozen, WindowFrozenError } from "../engine/window-frozen.js";
@@ -62,8 +62,8 @@ export const screenshotSchema = {
     .describe("Capture a specific monitor (0 = primary). Use desktop_state({includeScreen:true}) to list displays."),
   region: z
     .object({
-      x: z.coerce.number().describe("Left edge. Without windowTitle: virtual screen coordinates. With windowTitle: window-local coordinates (0 = window left edge)."),
-      y: z.coerce.number().describe("Top edge. Without windowTitle: virtual screen coordinates. With windowTitle: window-local coordinates (0 = window top edge)."),
+      x: z.coerce.number().describe("Left edge. Without windowTitle: virtual screen coordinates. With windowTitle: window-local coordinates from the origin the reply reports (0 = its left edge)."),
+      y: z.coerce.number().describe("Top edge. Without windowTitle: virtual screen coordinates. With windowTitle: window-local coordinates from the origin the reply reports (0 = its top edge)."),
       width: z.coerce.number().positive(),
       height: z.coerce.number().positive(),
     })
@@ -71,7 +71,7 @@ export const screenshotSchema = {
     .describe(
       "Capture only this sub-region. " +
       "Without windowTitle: virtual screen coordinates. " +
-      "With windowTitle: window-local coordinates — useful to exclude browser chrome (tabs/address bar). " +
+      "With windowTitle: window-local coordinates from the origin the reply reports — useful to exclude browser chrome (tabs/address bar). " +
       "Example: windowTitle='Chrome', region={x:0, y:120, width:1920, height:900} skips the 120px browser chrome."
     ),
   maxDimension: z
@@ -126,7 +126,7 @@ export const screenshotSchema = {
       "  'meta'  — window title + screen region only (~20 tok/window, cheapest)\n" +
       "  'text'  — UIA element tree as JSON with text values (~100-300 tok/window, no image)\n" +
       "  'image' — actual screenshot pixels. Returns a cheap by-ref resource_link by default (no inline base64); pass confirmImage=true to ALSO embed the inline image.\n" +
-      "  'som'   — Set-of-Marks elements + annotated image (bypasses UIA entirely). Returns the OCR elements[] plus a cheap by-ref resource_link by default (no inline base64); pass confirmImage=true to ALSO embed the annotated bitmap.\n" +
+      "  'som'   — Set-of-Marks elements + annotated image (bypasses UIA entirely). Returns the OCR elements[] plus a cheap by-ref resource_link by default (no inline base64); pass confirmImage=true to ALSO embed the annotated bitmap. Its captureId lets mouse_click({captureId, element}) click an element by its number, following the window if it moved.\n" +
       "  'ocr'   — Windows OCR words with screen-pixel clickAt coords (Phase 4: absorbs former screenshot_ocr). " +
       "Use when UIA returns no actionable elements (WinUI3 custom-drawn UIs, game overlays, PDF viewers). " +
       "Note: detail='text' auto-falls back to OCR via ocrFallback='auto'; choose detail='ocr' only when forcing OCR unconditionally."
@@ -160,7 +160,7 @@ export const screenshotSchema = {
     .default("auto")
     .describe(
       "OCR fallback behaviour when detail='text'. " +
-      "'auto' (default): fire Windows OCR if UIA returns 0 actionable elements OR hints.uiaSparse=true (UIA returned <5 elements, typical for Chrome). " +
+      "'auto' (default): fire Windows OCR if UIA returns 0 actionable elements OR hints.uiaSparse=true (UIA returned <5 elements, typical for Chrome, or nothing but the window's title bar, or the title bar and one element with no name and no pattern, typical for canvas apps). " +
       "'always': always augment actionable[] with OCR words. " +
       "'never': disable OCR entirely."
     ),
@@ -198,7 +198,7 @@ export const screenshotOcrSchema = {
       height: z.coerce.number().positive(),
     })
     .optional()
-    .describe("Optional sub-region in window-local coordinates"),
+    .describe("Optional sub-region in window-local coordinates, from the origin the reply reports"),
 };
 
 export const screenshotBgSchema = {
@@ -525,6 +525,46 @@ export const screenshotHandler = async (args: {
       const somResult = await runSomPipeline(resolvedTitle, targetHwnd, ocrLanguage, 2, preprocessPolicy, preprocessAdaptive);
       const somLangWarning = ocrLanguageWarning(ocrLanguage); // internal #357 (gate 2 on #961)
       if (somLangWarning !== null) screenshotWarnings.push(somLangWarning);
+      // ADR-026 §3: persist the annotated SoM bitmap + return a by-ref link by
+      // default; confirmImage additionally inlines it. elements[] stay cheap text
+      // (AC7: SoM kept). Never silent-empty — when som rendered, a ref is always
+      // attached (R6 degrade falls back to inline + warning).
+      // Public #1070: saved with the window and each element's centre, so mouse_click({captureId, element}) can click
+      // an element by its number and follow the window if it moved since.
+      let somBlocks: ToolResult["content"] = [];
+      let somCaptureId: string | undefined;
+      let somWarning: string | undefined;
+      if (somResult.somImage) {
+        const dims = pngDimensions(somResult.somImage.base64) ?? { width: 0, height: 0 };
+        const origin = somResult.origin;
+        const hwndStr = somResult.resolvedHwnd;
+        // The rect read with the origin, before the OCR: one read after it would make a window that moved during the
+        // read look as if it had not (/code-review on #1089).
+        const rect = somResult.windowRect ?? null;
+        const ident = hwndStr !== undefined ? windowIdentityFor(hwndStr) : null;
+        const geometry = origin ? {
+          origin,
+          scale: 1,
+          ...(hwndStr !== undefined && {
+            window: { hwnd: hwndStr, title: somResult.resolvedWindowTitle, rect, ...(ident && { pid: ident.pid, processStartTimeMs: ident.processStartTimeMs }) },
+          }),
+          marks: somResult.elements.map((el) => ({ id: el.id, x: el.clickAt.x - origin.x, y: el.clickAt.y - origin.y })),
+        } : undefined;
+        const built = buildImageBlocks({
+          base64: somResult.somImage.base64,
+          mimeType: somResult.somImage.mimeType,
+          width: dims.width,
+          height: dims.height,
+          wantInline: confirmImage,
+          meta: { tag: somResult.resolvedWindowTitle, ...(geometry && { geometry }) },
+          describe: (i) =>
+            `Set-of-Marks annotated bitmap ${i.width}×${i.height} (${i.bytes} bytes). ` +
+            `Open only if you need to see the marks — the elements[] above already carry IDs and clickAt coords.`,
+        });
+        somBlocks = built.blocks;
+        somWarning = built.warning;
+        if (geometry) somCaptureId = built.captureId;
+      }
       const content: ToolResult["content"] = [
         {
           type: "text" as const,
@@ -532,6 +572,7 @@ export const screenshotHandler = async (args: {
             {
               window: somResult.resolvedWindowTitle,
               detail: "som",
+              ...(somCaptureId !== undefined && { captureId: somCaptureId }),
               elements: somResult.elements,
               preprocessScale: somResult.preprocessScale,
               ...(screenshotWarnings.length > 0 ? { hints: { warnings: screenshotWarnings } } : {}),
@@ -540,28 +581,9 @@ export const screenshotHandler = async (args: {
             2
           ),
         },
+        ...somBlocks,
       ];
-
-      // ADR-026 §3: persist the annotated SoM bitmap + return a by-ref link by
-      // default; confirmImage additionally inlines it. elements[] above stay
-      // cheap text (AC7: SoM kept). Never silent-empty — when som rendered, a ref
-      // is always attached (R6 degrade falls back to inline + warning).
-      if (somResult.somImage) {
-        const dims = pngDimensions(somResult.somImage.base64) ?? { width: 0, height: 0 };
-        const { blocks, warning } = buildImageBlocks({
-          base64: somResult.somImage.base64,
-          mimeType: somResult.somImage.mimeType,
-          width: dims.width,
-          height: dims.height,
-          wantInline: confirmImage,
-          meta: { tag: somResult.resolvedWindowTitle },
-          describe: (i) =>
-            `Set-of-Marks annotated bitmap ${i.width}×${i.height} (${i.bytes} bytes). ` +
-            `Open only if you need to see the marks — the elements[] above already carry IDs and clickAt coords.`,
-        });
-        content.push(...blocks);
-        if (warning) content.push({ type: "text" as const, text: JSON.stringify({ hints: { warnings: [warning] } }) });
-      }
+      if (somWarning) content.push({ type: "text" as const, text: JSON.stringify({ hints: { warnings: [somWarning] } }) });
 
       return { content };
     }
@@ -830,7 +852,9 @@ export const screenshotHandler = async (args: {
 
         // Compute hints from raw UIA output
         const winui3 = WINUI3_CLASS_RE.test(raw?.windowClassName ?? "");
-        const uiaSparse = raw !== null && raw.elementCount < 5;
+        // A read of nothing but the system title bar is sparse too: a window whose content UIA cannot see still has
+        // its caption (Ruffle, #1086); so is the title bar and one blank surface (a drawn canvas, internal #449).
+        const uiaSparse = raw !== null && uiaReadIsSparse(raw);
         const cacheStateHints = buildCacheStateHints(targetHwnd, invalidation);
         const hints: {
           winui3: boolean;
@@ -856,7 +880,8 @@ export const screenshotHandler = async (args: {
         // OCR fallback — fires when:
         //   - always requested, OR
         //   - auto + UIA has no actionable elements, OR
-        //   - auto + UIA is sparse (< 5 elements, typical for Chrome)
+        //   - auto + UIA is sparse (< 5 elements, typical for Chrome, or nothing but the title bar or the title bar and
+        //     one blank surface: canvas apps)
         const shouldOcr =
           !ocrTerminalTried && (ocrFallback === "always" ||
           (ocrFallback === "auto" && (result.actionable.length === 0 || uiaSparse || isChromium)));
@@ -1154,7 +1179,7 @@ export const screenshotHandler = async (args: {
       // Internal #246: a WGC rescue frame starts at the visible frame, not the rect's corner; its
       // origin comes from there, or it gets none when that cannot be read.
       const rescueFrame = result.source === "wgc"
-        ? capturedFrameRect(targetHwnd, result.source, windowRegion, cropForCapture ? undefined : { width: result.width, height: result.height })
+        ? capturedFrameRect(targetHwnd, result.source, windowRegion, cropForCapture ? undefined : (result.sourceSize ?? result))
         : null;
       // Public #1068: the origin the text gives, as data (null where it gives none), and the scale unrounded.
       let structuredOrigin: { x: number; y: number } | null = null;
@@ -1397,7 +1422,7 @@ export const screenshotBgHandler = async ({
           hwnd,
           result.source,
           windowScreenRegion ?? { x: 0, y: 0, width: 0, height: 0 },
-          region ? undefined : { width: result.width, height: result.height },
+          region ? undefined : (result.sourceSize ?? result),
         )
       : windowScreenRegion;
     let originPrinted = false;
@@ -1533,7 +1558,6 @@ export const screenshotOcrHandler = async ({
     }
 
     const origin = { x: win.region.x, y: win.region.y };
-    const maxDim = 1280;
 
     // Use PrintWindow (PW_RENDERFULLCONTENT) so the window is captured correctly
     // even when covered by other windows (e.g. Claude Code on top of Paint).
@@ -1543,32 +1567,35 @@ export const screenshotOcrHandler = async ({
     // go through the OCR entries that refuse it).
     refuseIfFrozen(win.hwnd, "screenshot");
     refuseIfMinimized(win.hwnd, "screenshot");
-    const captured = await captureWindowBackground(win.hwnd, maxDim);
+    const captured = await captureWindowBackground(win.hwnd, ocrCaptureOptions(win.hwnd));
     // Internal #246: a WGC frame covers the visible frame, not the rect; map through what it covers.
     // When the frame cannot be read or its shape is not the capture's, the rect, as before #246.
-    const frame = capturedFrameRect(win.hwnd, captured.source, win.region, captured) ?? win.region;
+    // The frame's own size for the shape check: the OCR scale rounds each side on its own (/code-review on #1085).
+    const frame = capturedFrameRect(win.hwnd, captured.source, win.region, captured.sourceSize ?? captured) ?? win.region;
     origin.x = frame.x;
     origin.y = frame.y;
     const scaleX = frame.width / captured.width;
     const scaleY = frame.height / captured.height;
 
-    // If a sub-region was requested, restrict which words survive later
+    // If a sub-region was requested, restrict which words survive later. It is relative to the origin this reply reports
+    // — the frame the words map through (the visible frame on WGC), not the rect ~7 px outside it (internal #443) —
+    // as an image road's region is relative to the origin it reports.
     const subRegionFilter = subRegion
       ? {
-          x: win.region.x + subRegion.x,
-          y: win.region.y + subRegion.y,
-          right: win.region.x + subRegion.x + subRegion.width,
-          bottom: win.region.y + subRegion.y + subRegion.height,
+          x: frame.x + subRegion.x,
+          y: frame.y + subRegion.y,
+          right: frame.x + subRegion.x + subRegion.width,
+          bottom: frame.y + subRegion.y + subRegion.height,
         }
       : null;
 
-    const rawWords = await runOcr(captured.base64, language);
+    const { words: rawWords, deskew } = await runOcr(captured.base64, language);
     const languageWarning = ocrLanguageWarning(language); // internal #357
     if (languageWarning !== null) ocrWarnings.push(languageWarning);
 
     // Scale image-local bboxes → screen coords, then merge adjacent characters
     const scaledWords = rawWords.map((w) => ({
-      text: w.text,
+      ...w, // the engine's line with the text (internal #454)
       bbox: {
         x: Math.round(origin.x + w.bbox.x * scaleX),
         y: Math.round(origin.y + w.bbox.y * scaleY),
@@ -1577,7 +1604,7 @@ export const screenshotOcrHandler = async ({
       },
     }));
     // Merged in the engine's frame, then turned back onto the ink (#1070).
-    const merged = undoTextAngle(mergeNearbyWords(scaledWords), rawWords.deskew, {
+    const merged = undoTextAngle(mergeNearbyWords(scaledWords), deskew, {
       scaleX, scaleY, offsetX: origin.x, offsetY: origin.y,
     });
 

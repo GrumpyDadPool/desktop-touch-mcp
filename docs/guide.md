@@ -339,6 +339,8 @@ This eliminates a whole class of off-by-one and scale bugs. Without origin/scale
 
 Or pass the capture itself: `mouse_click(captureId=<capture.captureId>, x=640, y=300)` takes the `captureId` from the reply's `{"capture": …}` block and places the pixel from the origin and scale saved with it, so no copy of the origin can go stale. The click goes to the window the capture was of; if it moved or resized since, the point follows its corner, and the reply's `capture.windowMoved` gives the offset and `capture.windowResized` the new size. If the window's contents at the point changed since the capture (scrolled, a list reordered), `capture.atPoint.changed` is `true` and a warning asks for a new screenshot; the click is still made. A window that has closed since, or whose handle now names another window, is refused (`CaptureWindowGone`), and nothing is clicked.
 
+In a window UI Automation cannot see into (a game, a Flash/Ruffle movie, a canvas app), click a label by its text: `mouse_click(windowTitle="Ruffle", text="Start")` reads the window now by OCR and clicks the label that reads "Start" as a whole (`Press Start to begin` does not count). If nothing reads so, nothing is clicked and the reply lists what was read (`TextNotFound`, `context.read`): a stylised font may read as `STRRT`, and you can call again with that text. If several labels read so (`TextNotUnique`), the reply lists them and everything else read, so you can tell which one is under or beside the label you mean. Each label has a number: click it with `mouse_click(captureId=<context.captureId>, element=<its number>)`, or pass `nth`. To act through a lease instead, `desktop_discover(target={windowTitle:"Ruffle"}, query="Start")` finds OCR labels more loosely (a part of a label, or OCR look-alike letters) and lists whole matches first; `desktop_act(lease)` then clicks the one you pick. When the text reads differently each time, `screenshot(detail="som", windowTitle="Ruffle")` numbers the labels on an image; look at it and click one by its number with `mouse_click(captureId=<its captureId>, element=3)`.
+
 ---
 
 ## `screenshot` key parameters
@@ -350,7 +352,7 @@ detail="meta"           — Title + region only (cheapest, ~20 tok/window)
 dotByDot=true           — 1:1 WebP; image_px + origin = screen_px
 dotByDotMaxDimension=N  — cap longest edge (response includes scale for coord math)
 grayscale=true          — ~50% smaller for text-heavy captures (code/AWS console)
-region={x,y,w,h}        — with windowTitle: window-local coords (exclude browser chrome)
+region={x,y,w,h}        — with windowTitle: window-local coords from the reply's origin (exclude browser chrome)
                           without: virtual screen coords
 diffMode=true           — I-frame first call, P-frame (changed windows only) after (~160 tok)
 ocrFallback="auto"      — detail='text' auto-fires Windows OCR on uiaSparse or empty

@@ -14,6 +14,7 @@
  *     (each hwnd/tabId/windowTitle has its own LeaseStore and generation counter).
  */
 
+import { labelsOf } from "./_text-match.js";
 import { runClassic, CLASSIC_NOTE, CLASSIC_NOTE_STILL_RUNNING, CLASSIC_NOTE_NOT_USED, type UiaClient } from "../engine/uia-client-scope.js";
 import { nativeUia } from "../engine/native-engine.js";
 import { z } from "zod";
@@ -838,7 +839,7 @@ const uiaClientSchema = z.enum(["default", "classic"]).optional().describe(
 export const desktopSeeSchema = {
   target:      targetSchema.describe("Target window (windowTitle / hwnd) or browser tab (tabId). Omit for foreground window."),
   view:        z.enum(["action", "explore", "debug"]).optional().describe("action (default, ≤20 entities), explore (≤50), debug (includes raw rect)"),
-  query:       z.string().optional().describe("Filter entities by their own name (case-insensitive substring). The words added to tell same-named browser controls apart (`Delete — Alpha`, `(1 of 2)`) are not matched. A Word page also matches by the text visible on it, which is not returned"),
+  query:       z.string().optional().describe("Filter entities by their own name (case-insensitive substring). The words added to tell same-named browser controls apart (`Delete — Alpha`, `(1 of 2)`) are not matched. A Word page also matches by the text visible on it, which is not returned. A label read by OCR (sources 'ocr') is also found more loosely than mouse_click({text}) clicks: ignoring width, case, spaces, dashes and the OCR's look-alike letters (o/0, l/1/i). Labels that are the query as a whole are listed first, then labels that are it but for a Japanese access key ('ヘルプ(H)' for 'ヘルプ', '開く(O)...' for '開く'), then OCR look-alikes"),
   maxEntities: z.number().int().min(1).max(200).optional().describe("Override entity count limit"),
   debug:       coercedBoolean().optional().describe("Include raw screen coordinates in response (debug only — never relay to end-users)"),
   uiaClient:   uiaClientSchema,
@@ -1818,7 +1819,7 @@ function assembleRoiCaptureFromSom(
   // the discover snapshot by geometry AND label (so an in-place text change is
   // preserved). Pure logic in `_roi-preview.ts` (`buildRoiPreviewEntities`).
   const entities = buildRoiPreviewEntities(
-    som.elements,
+    labelsOf(som), // the labels discover's OCR lane offers (public #1088)
     facade.getDiscoverEntitiesForViewId(viewId),
   );
 
@@ -2089,7 +2090,7 @@ export function registerDesktopTools(server: McpServer): void {
       "[EXPERIMENTAL] Find actionable entities and emit leases for desktop_act. Observe a window or browser tab and return interactive entities as structured data.",
       "Supports multiple source lanes: UIA (native), CDP (browser), terminal buffer, and visual GPU.",
       "Returns entities with leases — pass a lease to desktop_act to interact.",
-      "Raw screen coordinates are NOT returned in normal mode (debug=true only).",
+      "Raw screen coordinates are NOT returned in normal mode (debug=true or view=debug only).",
       "If response.warnings[] is non-empty, results may be partial — except dialog_resolved_via_owner_chain, parent_disabled_prefer_popup and target_title_mismatch, which say which window was read.",
       "response.constraints (when present) is a structured summary of provider limitations — use it to decide fallback without parsing warnings[] strings.",
       "constraints.entityZeroReason (when entities is empty) explains WHY: foreground_unresolved → add target.windowTitle; query_no_match → query matched nothing read (off-screen text, and text UIA does not expose — spreadsheet cell values, some document bodies and Java windows — are never in the list; a Word page is matched by the lines visible on it; with uia_tree_truncated it may also lie past the cap): scroll it into view and call again, or read visible text with screenshot(detail='ocr'); target_window_gone → the window target.hwnd named has closed; discover the window it belonged to, or call without target.hwnd; window_excluded → the target is excluded from every tool surface of this server (the key locker's own windows): nothing was read, and calling again returns the same, so target another window; window_frozen → the window's app is suspended by Windows (minimised or not shown): UI Automation reads nothing from it and a capture shows its last frame, so nothing was read — restore or show the window, then call again;",

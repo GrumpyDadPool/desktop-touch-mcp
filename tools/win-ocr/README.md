@@ -15,7 +15,7 @@ Each word object:
   "text": "NORTH",
   "bbox": {"x": 10, "y": 5, "width": 50, "height": 12},
   "lineWordCount": 3,
-  "lineCharCount": 23
+  "lineCharCount": 25
 }
 ```
 
@@ -29,21 +29,19 @@ Each word object:
 | `lineWordCount` | `OcrLine.Words.Count` — number of word tokens in this line |
 | `lineCharCount` | `OcrLine.Text.Length` — full line text length including spaces |
 
-These fields are consumed by `calibrateOcrConfidence()` in `ocr-bridge.ts`
-to derive a **word density** quality signal:
+Words are sent line by line, in order. The server cuts the list into the
+engine's lines by `lineWordCount` (`runOcr` → `OcrWord.line`) and merges words
+only within a line (internal #454): the engine puts each row in its own line,
+where grouping by height chained two rows through another column's words.
+Without the counts it falls back to grouping by height, so keep
+`lineWordCount` and the line-by-line order.
 
-```
-wordDensity = lineWordCount / max(1, lineCharCount)
-```
-
-For a healthy ASCII line like `"NORTH Integration Service"` (3 words, 25 chars):
-- density ≈ 0.12 → healthy
-
-For an over-split line like `"F A N U C"` (5 words, 9 chars):
-- density ≈ 0.56 → suspected OCR fragmentation → confidence penalty applied
-
-CJK lines are excluded from density penalisation because single-character
-tokenisation is normal (e.g. `"フ","ァ","イ","ル"` for `"ファイル"`).
+`lineCharCount` is not used. A word-density confidence penalty
+(`lineWordCount / lineCharCount`) was written for over-split ASCII lines but
+never ran, and was removed (internal #442): Windows OCR gives Japanese one word
+per character with a space between each, and spaced page numbers
+(`"1 2 3 4 5 6"`, 6 words, 11 chars) read as a dense line, so it flagged
+correct reads.
 
 ## Build
 
