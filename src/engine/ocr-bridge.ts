@@ -33,7 +33,7 @@ export interface OcrWord {
   /**
    * The engine's line (OcrLine) this word came from, numbered by runOcr (unique across reads). The engine puts each row of
    * text in its own line, even where another column's words sit at in-between heights; mergeNearbyWords merges
-   * within it. Absent when an older win-ocr.exe did not send its lines' word counts, or they did not add up.
+   * within it, and joins two lines on one row only where a Japanese label almost touches across them (internal #456). Absent when an older win-ocr.exe did not send its lines' word counts, or they did not add up.
    */
   line?: number;
   /**
@@ -141,6 +141,7 @@ async function runOcrExe(pngBytes: Buffer, language: string, timeoutMs: number):
  *  3. Merge consecutive words whose horizontal gap ≤ max(gapThreshold, avgH×0.5); when the left word ends in a CJK
  *     glyph or a Japanese access key and the right one starts with a CJK glyph, at most 0.7 × the line's height
  *     (`CJK_JOIN_GAP_RATIO`, internal #452).
+ *  4. Join two lines on one row where a CJK glyph almost touches a CJK glyph across them (`joinTouchingLines`, #456).
  *
  * gapThreshold (default 12px) is a minimum baseline but the threshold scales
  * with glyph height to stay correct across DPI settings.
@@ -156,22 +157,84 @@ export function mergeNearbyWords(words: OcrWord[], gapThreshold = 12): OcrWord[]
 
 function mergeLevelWords(words: OcrWord[], gapThreshold: number): OcrWord[] {
   if (words.length === 0) return words;
-  return mergeLines(groupIntoLines(words), gapThreshold);
+  return rowsTopToBottom(linesOf(words)).flatMap((row) =>
+    joinTouchingLines(row.map((line) => mergeLines([[...line].sort((a, b) => a.bbox.x - b.bbox.x)], gapThreshold))));
 }
 
 /**
- * The words grouped into lines, top to bottom (lines on one row left to right).
+ * Two engine lines side by side on one row join only where a CJK glyph meets a CJK glyph and they almost touch: a gap
+ * of at most this share of the shorter height, and a vertical overlap of at least CROSS_LINE_MIN_OVERLAP of it
+ * (internal #456). Only that shape was measured as a split; Latin cells the engine reads as separate lines (a tight
+ * table header) are left apart (/code-review on #1107). The engine splits a
+ * label over two lines now and then (Wikipedia's 「文A 120 個の」|「言語版」: 3 px apart at ×2, 37 / 26 px tall), while
+ * the icon and label it puts on separate lines are a word space or more apart (win2's ocr-raw-1201 at ×2: 〇 |
+ * タスクを終了する 18 px at 23 px, Settings icons 28–32 px, Notepad word spaces 16–17 px at 29 px).
+ */
+const CROSS_LINE_GAP_RATIO = 0.35;
+const CROSS_LINE_MIN_OVERLAP = 0.7;
+
+/**
+ * Join the last span of each line with the first of the next line on its row where they almost touch (above). The
+ * right line becomes part of the left one: every span of it takes the left line's `line`, so the element pass can
+ * still join its tail (言語版 ▼) to the joined span (/code-review on #1107).
+ */
+function joinTouchingLines(lines: OcrWord[][]): OcrWord[] {
+  const out: OcrWord[] = [];
+  for (const spans of lines) {
+    const prev = out.at(-1);
+    const first = spans[0];
+    if (prev !== undefined && first !== undefined && almostTouching(prev, first)) {
+      out[out.length - 1] = joinSpans(prev, first);
+      out.push(...spans.slice(1).map((span) => withLineOf(prev, span)));
+    } else {
+      out.push(...spans);
+    }
+  }
+  return out;
+}
+
+function withLineOf(left: OcrWord, span: OcrWord): OcrWord {
+  const { line: _line, ...rest } = span;
+  return left.line === undefined ? rest : { ...rest, line: left.line };
+}
+
+function almostTouching(left: OcrWord, right: OcrWord): boolean {
+  if (!cjkContinues(left.text, right.text)) return false;
+  const gap = right.bbox.x - (left.bbox.x + left.bbox.width);
+  const shorter = Math.min(left.bbox.height, right.bbox.height);
+  const overlap = Math.min(left.bbox.y + left.bbox.height, right.bbox.y + right.bbox.height) - Math.max(left.bbox.y, right.bbox.y);
+  return shorter > 0 && gap >= -2 && gap <= shorter * CROSS_LINE_GAP_RATIO && overlap >= shorter * CROSS_LINE_MIN_OVERLAP;
+}
+
+/** The left text ends in a CJK glyph and the right one starts with one (by code point). */
+function cjkContinues(left: string, right: string): boolean {
+  return CJK.test(Array.from(left.trimEnd()).at(-1) ?? "") && CJK.test(Array.from(right.trimStart())[0] ?? "");
+}
+
+function joinSpans(left: OcrWord, right: OcrWord): OcrWord {
+  const top = Math.min(left.bbox.y, right.bbox.y);
+  const bottom = Math.max(left.bbox.y + left.bbox.height, right.bbox.y + right.bbox.height);
+  const rightEdge = Math.max(left.bbox.x + left.bbox.width, right.bbox.x + right.bbox.width);
+  const gap = right.bbox.x - (left.bbox.x + left.bbox.width);
+  const last = left.text.at(-1) ?? "";
+  const separator = gap > Math.min(left.bbox.height, right.bbox.height) * 0.25 && /[a-zA-Z0-9]/.test(last) ? " " : "";
+  const { rowAngle, ...rest } = left;
+  return {
+    ...rest,
+    text: left.text + separator + right.text,
+    bbox: { x: left.bbox.x, y: top, width: rightEdge - left.bbox.x, height: bottom - top },
+    ...(rowAngle !== undefined && rowAngle === right.rowAngle ? { rowAngle } : {}),
+  };
+}
+
+/**
+ * The words by engine line, and those without one clustered by height; in no particular order.
  *
  * Words with the engine's line (`OcrWord.line`) are grouped by it. Re-clustering them by height compares each word
  * with the previous one in mid-y order, so another column's words (or a small kana) at in-between heights chain two
  * rows into one line, and merging that line joined a character of each row (internal #454: Settings' two-row
  * paragraph read as "テ能", "た新"). Words without one (an older win-ocr.exe) are clustered by height as before.
  */
-function groupIntoLines(words: OcrWord[]): OcrWord[][] {
-  return rowsTopToBottom(linesOf(words)).flat().map((line) => [...line].sort((a, b) => a.bbox.x - b.bbox.x));
-}
-
-/** The words by engine line, and those without one clustered by height; in no particular order. */
 function linesOf(words: OcrWord[]): OcrWord[][] {
   const byEngineLine = new Map<number, OcrWord[]>();
   const loose: OcrWord[] = [];
@@ -214,6 +277,9 @@ function clusterByHeight(words: OcrWord[]): OcrWord[][] {
  * within 0.6 of their average height of the row's first line — the first, not the previous, or an in-between
  * column's line would chain two rows of a paragraph again — and it does not overlap a line of the row horizontally.
  */
+/** Glyph boxes of neighbouring lines may overlap by a pixel or two (mergeLines allows the same -2). */
+const ROW_OVERLAP_SLACK = 2;
+
 function rowsTopToBottom(lines: OcrWord[][]): OcrWord[][][] {
   const placed = lines.map((ws) => ({
     ws,
@@ -226,7 +292,7 @@ function rowsTopToBottom(lines: OcrWord[][]): OcrWord[][][] {
   for (const line of placed) {
     const row = rows.find((r) =>
       Math.abs(line.mid - r[0]!.mid) < ((line.height + r[0]!.height) / 2) * 0.6
-      && r.every((l) => line.right <= l.left || line.left >= l.right));
+      && r.every((l) => line.right <= l.left + ROW_OVERLAP_SLACK || line.left >= l.right - ROW_OVERLAP_SLACK));
     if (row) row.push(line);
     else rows.push([line]);
   }
@@ -314,18 +380,66 @@ function mergeLines(lines: OcrWord[][], gapThreshold: number): OcrWord[] {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * Detect the best OCR language from the Windows system locale via
- * Intl.DateTimeFormat().resolvedOptions().locale (reads OS preferred language).
+ * The OCR language: DESKTOP_TOUCH_OCR_LANG when set (and Windows has an OCR pack for it), otherwise the locale's
+ * via Intl.DateTimeFormat().resolvedOptions().locale (on Windows, the regional-format locale).
  *
- * Returns the BCP-47 primary tag verbatim (e.g. "ja", "en", "zh") so
+ * Returns DESKTOP_TOUCH_OCR_LANG as language-script-region (e.g. "en-US"), or the locale's primary tag (e.g. "ja") so
  * win-ocr.exe / Windows.Media.Ocr can resolve it against whichever language
  * packs the OS actually has installed. Falls back to "en" only when the locale
  * is empty (extremely rare; happens with stripped-down container images).
  */
 export function detectOcrLanguage(): string {
+  // Internal #460: DESKTOP_TOUCH_OCR_LANG picks the language for every OCR road (an English app on a Japanese
+  // machine), unless an OCR with it showed that Windows has no pack for it: then the locale, as without it.
+  const wanted = configuredOcrLanguage();
+  if (wanted !== undefined && !ocrLanguageMissing.has(wanted.toLowerCase())) return wanted;
   const locale = Intl.DateTimeFormat().resolvedOptions().locale;
   const primary = locale.split("-")[0]?.toLowerCase();
   return primary || "en";
+}
+
+/** The environment variable that sets the OCR language (BCP-47, e.g. "en-US" or "en"). */
+export const OCR_LANGUAGE_ENV = "DESKTOP_TOUCH_OCR_LANG";
+
+/**
+ * DESKTOP_TOUCH_OCR_LANG when it is a well-formed BCP-47 tag, canonicalised; else undefined. Checked here, before any
+ * read, with the runtime's own BCP-47 parser: a tag Windows would refuse ("en-US-US") never reaches win-ocr, so no
+ * read fails on it and nothing is decided from a failure (/code-review on #1106).
+ */
+function configuredOcrLanguage(): string | undefined {
+  const raw = process.env[OCR_LANGUAGE_ENV]?.trim();
+  if (!raw) return undefined;
+  try {
+    // Language, script and region only: extensions and variants ("-u-…", "en-US-posix") are not engine names, and
+    // Windows' Language may refuse them (/code-review on #1106).
+    const l = new Intl.Locale(Intl.getCanonicalLocales(raw)[0]!);
+    return [l.language, l.script, l.region].filter((p) => p !== undefined).join("-");
+  } catch {
+    return undefined;
+  }
+}
+
+/** Languages asked for by DESKTOP_TOUCH_OCR_LANG that an OCR read with another engine (no pack installed). */
+const ocrLanguageMissing = new Set<string>();
+
+/**
+ * While DESKTOP_TOUCH_OCR_LANG is set but not in use — not a well-formed language tag, or with no OCR pack installed
+ * (an OCR with it was read by another language's engine) — the reason, for every OCR reply to carry; null otherwise. Said on every reply rather than once: a
+ * setting that is silently not in effect is the failure this switch exists to prevent (win2 and /code-review on #1106).
+ */
+export function ocrLanguageConfigNotice(): string | null {
+  const raw = process.env[OCR_LANGUAGE_ENV]?.trim();
+  if (!raw) return null;
+  const wanted = configuredOcrLanguage();
+  const using = detectOcrLanguage();
+  if (wanted === undefined) {
+    return `ocr_language_config_ignored: ${OCR_LANGUAGE_ENV}='${raw}' is not a language tag (like 'en-US'), so the server's OCR language is '${using}'.`;
+  }
+  if (ocrLanguageMissing.has(wanted.toLowerCase())) {
+    return `ocr_language_config_ignored: Windows has no OCR engine for ${OCR_LANGUAGE_ENV}='${raw}', so the server's OCR language is '${using}'. ` +
+      `Add the language's OCR pack (Settings > Time & language > Language & region > its options > Optical character recognition), then restart the server.`;
+  }
+  return null;
 }
 
 /**
@@ -345,9 +459,28 @@ export async function runOcr(pngBase64: string, language = detectOcrLanguage()):
   const parsed = JSON.parse(output) as {
     words?: OcrWord[]; error?: string; language?: unknown; textAngle?: unknown; imageWidth?: unknown; imageHeight?: unknown;
   };
-  if (parsed.error) throw new Error(parsed.error);
+  if (parsed.error) {
+    // A well-formed DESKTOP_TOUCH_OCR_LANG tag Windows still refuses: said, naming the setting, instead of a bare
+    // WinRT message. Nothing is dropped on an error — an error can be the image's too (/code-review on #1106).
+    const wanted = configuredOcrLanguage();
+    if (wanted !== undefined && wanted.toLowerCase() === language.toLowerCase()) {
+      throw new Error(`Windows OCR refused ${OCR_LANGUAGE_ENV}='${process.env[OCR_LANGUAGE_ENV]?.trim()}' (${parsed.error.trim()}): unset it, or set a language Windows OCR supports such as 'en-US'.`);
+    }
+    throw new Error(parsed.error);
+  }
   // Keyed case-blind; an exe that does not say clears the entry rather than leave another read's answer (agy on #961).
-  if (typeof parsed.language === "string" && parsed.language !== "") ocrEngineLanguage.set(language.toLowerCase(), parsed.language);
+  if (typeof parsed.language === "string" && parsed.language !== "") {
+    ocrEngineLanguage.set(language.toLowerCase(), parsed.language);
+    // The configured language has no engine: later reads use the locale's (internal #460). This read already went
+    // through win-ocr's own fallback, and its warning (ocrLanguageWarning) says so.
+    const wanted = configuredOcrLanguage();
+    // Another language, or another script of it (zh-Hant read by zh-Hans), counts; another region does not: an English
+    // engine of another region (en-GB for en-US) still reads English better than the locale's, and ocrLanguageWarning
+    // names the region (/code-review on #1106).
+    if (wanted !== undefined && wanted.toLowerCase() === language.toLowerCase() && !sameLanguageAndScript(language, parsed.language)) {
+      ocrLanguageMissing.add(wanted.toLowerCase());
+    }
+  }
   else ocrEngineLanguage.delete(language.toLowerCase());
   const words = withEngineLines(parsed.words ?? []);
   // An older win-ocr.exe sends no angle, and a straight read needs no turn: the rects are used as they are.
@@ -467,6 +600,33 @@ export function ocrLanguageUsed(requested: string): string | undefined {
   return ocrEngineLanguage.get(requested.toLowerCase());
 }
 
+/** Macrolanguages Windows names by an individual language: Norwegian 'no' is served by the 'nb' engine. */
+const OCR_LANGUAGE_ALIASES: Record<string, string> = { no: "nb" };
+
+/** The two primary subtags differ only by an alias ('no' and 'nb'): the same engine, not a fallback (/code-review on #1106). */
+function aliasOnly(requested: string, used: string): boolean {
+  const p = (t: string) => t.toLowerCase().split("-")[0]!;
+  return p(requested) !== p(used) && (OCR_LANGUAGE_ALIASES[p(requested)] ?? p(requested)) === (OCR_LANGUAGE_ALIASES[p(used)] ?? p(used));
+}
+
+/**
+ * The same language and script, regions aside, with the script each tag implies (`zh-TW` is Hant, `zh-Hans-CN` Hans;
+ * `sr` is Cyrl): another region of the same language and script reads it, another script does not (/code-review on
+ * #1106). A tag the runtime cannot parse compares by its primary subtag.
+ */
+function sameLanguageAndScript(requested: string, used: string): boolean {
+  const key = (tag: string): string => {
+    try {
+      const m = new Intl.Locale(tag).maximize();
+      return `${OCR_LANGUAGE_ALIASES[m.language] ?? m.language}-${m.script ?? ""}`;
+    } catch {
+      const p = tag.toLowerCase().split("-")[0]!;
+      return `${OCR_LANGUAGE_ALIASES[p] ?? p}-`;
+    }
+  };
+  return key(requested) === key(used);
+}
+
 /**
  * The same language when one tag extends the other ('en' and 'en-US', 'zh' and 'zh-Hans-CN'). Script subtags
  * are set aside first, since Windows names its engines with them and callers mostly do not: 'zh-CN' read by
@@ -493,16 +653,33 @@ function sameOcrLanguage(requested: string, used: string): boolean {
  */
 export function ocrLanguageWarning(requested: string): string | null {
   const used = ocrEngineLanguage.get(requested.toLowerCase());
-  if (used === undefined || sameOcrLanguage(requested, used)) return null;
-  return `ocr_language_fallback: no Windows OCR pack is installed for '${requested}', so the text was read ` +
+  if (used === undefined || (sameOcrLanguage(requested, used) || (sameLanguageAndScript(requested, used) && aliasOnly(requested, used)))) {
+    // Read with the server's own language while DESKTOP_TOUCH_OCR_LANG is set but not in use, or asked for that tag
+    // and it was dropped during this read (its pack is missing: the read itself found it): why (internal #460).
+    const asked = requested.toLowerCase();
+    return asked === detectOcrLanguage().toLowerCase() || ocrLanguageMissing.has(asked) ? ocrLanguageConfigNotice() : null;
+  }
+  // Read with another engine — and, when the server's language was asked for while the setting is not in use, why
+  // that was the language asked for.
+  const notice = requested.toLowerCase() === detectOcrLanguage().toLowerCase() ? ocrLanguageConfigNotice() : null;
+  const fallback = `ocr_language_fallback: no Windows OCR pack is installed for '${requested}', so the text was read ` +
     `with the '${used}' engine and may be misread. The user can add the pack in Settings > Time & language > ` +
     `Language & region > the language's options > Optical character recognition.`;
+  return notice !== null ? `${fallback} ${notice}` : fallback;
 }
 
 /** Test seam: forget what win-ocr reported. */
 export function _resetOcrLanguageUsedForTest(): void {
   ocrEngineLanguage.clear();
+  ocrLanguageMissing.clear();
 }
+
+/** Internal #457: the warning when a WGC frame could not be placed and its words went through the window rect. */
+export const FRAME_UNMAPPED_WARNING =
+  "The capture's visible frame could not be placed (the window moved or resized, its frame could not be read, or the " +
+  "capture's size did not match it), so the OCR positions were mapped through the window rectangle and may be off by " +
+  "its invisible border (about 7 px at 100% scaling, more at higher): read again; if this stays, take positions from " +
+  "desktop_discover (UI Automation) or allow for the border.";
 
 /**
  * Capture an OCR result from an explicit window handle (no title-based lookup).
@@ -517,7 +694,7 @@ export async function recognizeWindowByHwnd(
   hwnd: unknown,
   region: { x: number; y: number; width: number; height: number },
   language = detectOcrLanguage(),
-): Promise<{ words: OcrWord[]; origin: { x: number; y: number } }> {
+): Promise<{ words: OcrWord[]; origin: { x: number; y: number }; frameUnmapped?: true }> {
   // R3 tool-exclusion: parity with runSomPipeline — refuse to capture+OCR a key-locker window by
   // explicit hwnd (defense-in-depth; the current caller passes a focus-derived, already-filtered
   // hwnd, but the guard keeps this by-hwnd capture primitive from becoming a future bypass). Only a
@@ -537,7 +714,8 @@ export async function recognizeWindowByHwnd(
   // machine); map its words through what it covers. Unreadable, moved, or not the capture's shape →
   // the rect, as before. The shape is the frame's own size: the OCR scale rounds each side on its own, and
   // on a short window that alone is past the 0.5 % the check allows (/code-review on #1085).
-  const frame = capturedFrameRect(hwnd, captured.source, region, captured.sourceSize ?? captured) ?? region;
+  const mapped = capturedFrameRect(hwnd, captured.source, region, captured.sourceSize ?? captured);
+  const frame = mapped ?? region;
   origin.x = frame.x;
   origin.y = frame.y;
 
@@ -561,7 +739,8 @@ export async function recognizeWindowByHwnd(
   // Merge adjacent characters that Windows OCR split into individual words, in the engine's frame; then turn the
   // merged rects back onto the ink.
   const words = undoTextAngle(mergeNearbyWords(scaledWords), deskew, { scaleX, scaleY, offsetX: 0, offsetY: 0 });
-  return { words, origin };
+  // A WGC frame mapped through the rect is off by the border (~7 px; internal #457): said, not silent.
+  return { words, origin, ...(mapped === null && captured.source === "wgc" && { frameUnmapped: true as const }) };
 }
 
 /** Windows OCR reads UI text best at about 1.5× its size on a 96-dpi screen (win2 on #1070's spike: 80 labels). */
@@ -607,7 +786,7 @@ export function ocrCaptureOptions(hwnd: unknown): { scaleBy: (width: number, hei
 export async function recognizeWindow(
   windowTitle: string,
   language = detectOcrLanguage()
-): Promise<{ words: OcrWord[]; origin: { x: number; y: number } }> {
+): Promise<{ words: OcrWord[]; origin: { x: number; y: number }; frameUnmapped?: true }> {
   const wins = enumWindowsInZOrder();
   const win = wins.find((w) => w.title.toLowerCase().includes(windowTitle.toLowerCase()));
   if (!win) throw new Error(`Window not found: "${windowTitle}"`);
@@ -933,7 +1112,8 @@ export function decideEffectiveScale(
  *
  * The result is a flat array of `SomElement` ordered top→bottom, left→right. Words of different engine lines
  * (`OcrWord.line`) are not joined, even within the gap: the engine puts separate items on separate lines, so an
- * icon stays apart from its label (internal #454; a label the engine splits over two lines stays two: #456).
+ * icon stays apart from its label (internal #454). The exception is a Japanese label the engine splits over two lines on
+ * one row whose halves almost touch, which the word pass joins (internal #456).
  */
 export function clusterOcrWords(words: OcrWord[], elementGapThreshold = 35): SomElement[] {
   // Reuse the merge logic with a wider gap to produce element-level groups.
@@ -988,7 +1168,7 @@ export function findOcrWindowsByTitle(windowTitle: string): WindowZInfo[] {
  *
  * @param windowTitle      Partial window title (same matching convention as UIA calls).
  * @param hwnd             Optional HWND (bigint) — uses enumWindowsInZOrder when null.
- * @param ocrLang          BCP-47 language tag (default: auto-detected from system locale).
+ * @param ocrLang          BCP-47 language tag (default: DESKTOP_TOUCH_OCR_LANG, else the system locale).
  * @param scale            Base upscale factor for OCR preprocessing: 1..4 (default 2).
  * @param preprocessPolicy Controls effective scale selection strategy (default "auto").
  *   "auto"       — current behaviour: clamp to 1 on OOM (>8MP) or high-DPI (≥144dpi).

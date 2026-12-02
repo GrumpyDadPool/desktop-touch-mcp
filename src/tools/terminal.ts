@@ -125,7 +125,7 @@ export const terminalReadSchema = {
   sinceMarker: z.string().max(64).optional().describe("Marker returned from a previous call. If found in current text, only the diff is returned."),
   stripAnsi: coercedBooleanWithDefault(true).describe("Strip ANSI escape sequences (default true)."),
   source: z.enum(["auto", "uia", "ocr"]).default("auto").describe("'auto' = UIA TextPattern then OCR fallback; 'uia' = TextPattern only (fail on miss); 'ocr' = OCR only."),
-  ocrLanguage: z.string().max(20).optional().describe("BCP-47 language tag for OCR fallback. Auto-detects from system locale when omitted."),
+  ocrLanguage: z.string().max(20).optional().describe("BCP-47 language tag for OCR fallback. When omitted: the server's OCR language (DESKTOP_TOUCH_OCR_LANG, else the system locale)."),
 };
 
 export const terminalSendSchema = {
@@ -2518,6 +2518,11 @@ function isWindowStillAlive(hwnd: unknown): boolean {
   }
 }
 
+/** The OCR-language warnings of a read's hints that `run` passes on: an engine fallback, or DESKTOP_TOUCH_OCR_LANG not used. */
+export function ocrLanguageWarningsOf(warnings: readonly string[] | undefined): string[] {
+  return (warnings ?? []).filter((w) => w.startsWith("ocr_language_fallback:") || w.startsWith("ocr_language_config_ignored:"));
+}
+
 export const terminalRunHandler = async ({
   windowTitle, paneId, input, until, timeoutMs, sendOptions, readOptions,
 }: {
@@ -3139,10 +3144,9 @@ export const terminalRunHandler = async ({
           warnings?: string[];
         };
       };
-      // internal #357: a read over OCR with another language's engine says so; run passes it on (gate 2 on #961).
-      for (const w of parsed.hints?.warnings ?? []) {
-        if (w.startsWith("ocr_language_fallback:")) warnings.push(w);
-      }
+      // internal #357: a read over OCR with another language's engine says so; run passes it on (gate 2 on #961),
+      // and so does the notice that DESKTOP_TOUCH_OCR_LANG was not used (internal #462).
+      warnings.push(...ocrLanguageWarningsOf(parsed.hints?.warnings));
       if (parsed.ok === false) {
         // Surface read-handler failures (e.g. source:'uia' on a terminal
         // without TextPattern) instead of silently returning ok:true with
