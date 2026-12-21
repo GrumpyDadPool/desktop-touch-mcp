@@ -79,6 +79,16 @@ Update:
 
 They should all match the release version, for example `0.11.4`.
 
+**Write the CHANGELOG's dependency lines from what the zip ships, against the previous release's tag**, not from
+the PRs merged since. Dependency PRs merge between releases, so "from" in one PR is often a version no release
+shipped (2.4.6: #1139 bumped ws from 8.23.2, but 2.4.5 shipped 8.23.0, and sharp and semver had changed in
+earlier PRs). List every shipped package whose version changed:
+
+```bash
+git show vPREV:release/package-lock.json > prev-release-lock.json
+node -e 'const o=require(process.argv[1]).packages,n=require(process.argv[2]).packages;for(const k of [...new Set([...Object.keys(o),...Object.keys(n)])].sort()){const a=o[k]?.version,b=n[k]?.version;if(k&&a!==b)console.log(k,a,"->",b)}' "$PWD/prev-release-lock.json" "$PWD/release/package-lock.json"
+```
+
 Use:
 
 ```bash
@@ -407,6 +417,48 @@ Record every narrowing here so the exceptions stay visible:
       launcher's sha256 entries matched both zips.
     - MCP Registry: published 2.4.5 from mac (`mcp-publisher` 1.8.21, GitHub device login relayed to the user,
       after two device codes timed out). latest = 2.4.5, active.
+- **v2.4.6 (2026-12-21)**: narrowed by the user's decision. Against v2.4.5's `release/package-lock.json`, the zip
+  changes ws 8.23.0 → 8.23.4 (two high-severity DoS advisories; #1122, #1129, #1139), @modelcontextprotocol/sdk
+  1.32.2 → 1.32.3 (#1139), sharp 0.35.5 → 0.35.6 with its `@img/*` packages (#1122), and the semver under `execa`
+  5.7.2 → 5.7.3 (#1131). It also carries two runtime fixes (#1114 `terminal run`, #1115 `mouse_click` by text).
+  Outside docs, the site and tests, `git diff v2.4.5 8bebb3f7` (before the version bump) touches only `src/tools/mouse.ts`, `src/tools/terminal.ts`, the
+  two package manifests and their locks, and `server.json`; no Rust changed since 2.4.5. The pass had no screenshot
+  cell for the sharp update; D1 #1114 read its window by OCR (3/3), which goes through the image pipeline. The
+  passing D1 #1115 runs were refused before any reading. Build: a sandbox of main 8bebb3f7 plus the version bump, `npm ci` + `build:rs` (GNU release,
+  sha256 bdcbdd5a…0921) + `build`. v2.4.5's build was the control. Truth was read outside the MCP.
+  - D0: HTTP 6/6 on 23848 with `version: 2.4.6`, 32 tools. `publish --dry-run`: 5 files, 40.0 kB. npx from the
+    packed tarball stopped at the PENDING manifest, exit 1.
+  - D1 ws: a throwaway Chrome on a page served by the harness, 3/3. `browser_navigate`, `browser_click`,
+    `browser_fill` and `browser_eval` all answered, and the harness server logged the click and the filled value.
+    An earlier set of three answered `BrowserPointCovered` for the click (the context was not logged), while fill and
+    eval went through. A single 2.4.5 run answered `ok: true` for the click with no click logged by the server. The
+    browser code did not change in this release.
+  - D1 #1115: a window on desktop 2 and one with the same title here, with an unrelated window in front. 2.4.6 refused
+    `mouse_click({windowTitle, text})` with `WindowOnOtherDesktop`, `sameTitleOnScreen: true`, 3/3. The control 2.4.5
+    answered `false`. By `hwnd`, both answered `false`. The desktop did not switch, and neither window was clicked.
+    The harness first left the window just moved away as the active window. The off-desktop check then did not run
+    (it runs only when the active window is not the target), and the call read that window by OCR. 2.4.5 does the
+    same. This case is not in this release's diff.
+  - D1 #1114: `terminal(action:'run')` with `readOptions.source:'ocr'` on a conhost PowerShell, with
+    `DESKTOP_TOUCH_OCR_LANG='not a tag'`. 2.4.6 passed on `ocr_language_config_ignored` in `warnings`, 3/3. 2.4.5 did
+    not. With the variable unset, there was no such warning. Every run also answered `ok: false` with
+    `BaselineMarkerLost` (output empty) although the command ran (its witness file was written); 2.4.5 does the same.
+  - D3: WinForms setValue, Notepad type, Calculator invoke, 3/3 each.
+  - No P1 or regression.
+  - Before the tag, Opus, codex and agy reviewed the release diff. Opus found that the CHANGELOG gave ws as
+    "from 8.23.2", the version in #1139, while 2.4.5 shipped 8.23.0, and that the sharp and semver updates were
+    missing. The entry was rewritten from the shipped-lock diff, and the checklist step above was added. agy found
+    two wording points (the libvips version, and that the #1115 runs were refused before reading). codex found
+    nothing. agy needs a read rule in its settings to run headless.
+  - Post-publish (tag v2.4.6 = c83f302c; npm latest 2.4.6; every release job green, Verify included):
+    - Both zips carry ws 8.23.4, @modelcontextprotocol/sdk 1.32.3, sharp 0.35.6 and the semver under `execa` at
+      5.7.3, with `SERVER_VERSION` 2.4.6.
+    - Windows (win2, real cache, cwd %TEMP%): `--help` installed v2.4.6 in 96 s and printed `v2.4.6`, exit 0.
+      initialize over npx stdio answered in 2.3 s with `desktop-touch 2.4.6` and 32 tools, and stdin EOF exited 0
+      in 42 ms. v2.4.3 was pruned (its `.trash-*` was swept at the next start); dev-local, v2.4.5 and v2.4.6 remain.
+    - macOS: not run for this release.
+    - MCP Registry: published 2.4.6 from win2 (`mcp-publisher` 1.8.41, GitHub device login by the user).
+      latest = 2.4.6, active.
 
 ### HTTP Transport Verification (Required)
 
